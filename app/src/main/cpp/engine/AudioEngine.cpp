@@ -74,6 +74,10 @@ bool AudioEngine::start(float sampleRate, int32_t inputDeviceId,
     // Activate plugin chain with the power-of-2 callback frame count
     // so convolver plugins configure their partition size correctly
     LOGI("Using callback frame count: %u (power-of-2)", callbackFrameCount_);
+    vstSampleFrames_ = 0;
+    streamXRunBase_.store(0);
+    vstUnderrunBase_.store(chain_.getUnderrunCount());
+    debugLogFrames_ = 0;
     chain_.setSampleRate(sampleRate_, callbackFrameCount_);
     chain_.activate();
 
@@ -82,31 +86,132 @@ bool AudioEngine::start(float sampleRate, int32_t inputDeviceId,
     return true;
 }
 
-void AudioEngine::stop() {
-    LOGI("stop() entered tid=%ld isRunning_=%d", getTid(), isRunning_ ? 1 : 0);
-    if (!isRunning_) {
-        // Stream may have been closed by onErrorAfterClose (e.g. system closed stream when opening X11 UI).
-        // We must still call closeStreams() so streams are torn down with the 250ms wait before the
-        // destructor runs. Otherwise ~AudioEngine destroys outputStream_/inputStream_ while the
-        // AudioTrack callback thread is still in getStream() -> pthread_mutex_lock on destroyed mutex (SIGABRT).
-        LOGI("stop() isRunning_=0; calling closeStreams() anyway so streams tear down safely");
-        closeStreams();
-        return;
+bool AudioEngine::startUsb(int usbFd, const uint8_t* rawDescriptors, size_t descriptorsLen,
+                           float sampleRate, int32_t bufferFrames, int32_t inputChannel) {
+    LOGI("startUsb() ENTER tid=%ld fd=%d descLen=%zu sampleRate=%.0f bufFrames=%d inputCh=%d isRunning_=%d",
+         getTid(), usbFd, descriptorsLen, sampleRate, bufferFrames, inputChannel, isRunning_ ? 1 : 0);
+    if (isRunning_) {
+        LOGI("startUsb() early return (already running)");
+        return true;
     }
-    // Stop recording before tearing down the audio path
+
+    // Ensure any stale UAC/Oboe state is cleaned up before starting.
+    if (uacStream_) {
+        uacStream_->stop();
+        uacStream_.reset();
+    }
+
+    UacStreamConfig cfg;
+    cfg.requestedSampleRate = sampleRate > 0.0f ? static_cast<uint32_t>(sampleRate) : 48000u;
+    cfg.requestedBlockFrames = bufferFrames > 0 ? static_cast<uint32_t>(bufferFrames) : 0u;
+    cfg.inputChannel = inputChannel;
+
+    auto stream = std::make_unique<UacStream>();
+    // Start with isRunning_=false so the RT callback emits silence while we size buffers
+    // and activate the plugin chain.
+    if (!stream->start(usbFd, rawDescriptors, descriptorsLen, cfg,
+                       [this](const float* inMono, float* outL, float* outR, uint32_t numFrames) {
+                           if (!isRunning_.load(std::memory_order_acquire) || numFrames == 0) {
+                               std::memset(outL, 0, numFrames * sizeof(float));
+                               std::memset(outR, 0, numFrames * sizeof(float));
+                               return;
+                           }
+                           processAudioBlock(inMono, outL, outR, static_cast<int32_t>(numFrames));
+                           const float targetGain = usbOutputGain_.load(std::memory_order_relaxed);
+                           if (usbCurrentGain_ != targetGain) {
+                               const float maxStep = 1.0f / std::max(1.0f, sampleRate_ * 0.005f);
+                               for (uint32_t f = 0; f < numFrames; ++f) {
+                                   float diff = targetGain - usbCurrentGain_;
+                                   if (std::fabs(diff) <= maxStep) {
+                                       usbCurrentGain_ = targetGain;
+                                   } else {
+                                       usbCurrentGain_ += (diff > 0.0f ? maxStep : -maxStep);
+                                   }
+                                   outL[f] *= usbCurrentGain_;
+                                   outR[f] *= usbCurrentGain_;
+                               }
+                           } else if (usbCurrentGain_ != 1.0f) {
+                               const float g = usbCurrentGain_;
+                               for (uint32_t f = 0; f < numFrames; ++f) {
+                                   outL[f] *= g;
+                                   outR[f] *= g;
+                               }
+                           }
+                       })) {
+        LOGE("startUsb(): UacStream::start failed");
+        return false;
+    }
+
+    UacStreamStatus status = stream->getStatus();
+    sampleRate_ = static_cast<float>(status.sampleRate);
+    callbackFrameCount_ = status.blockFrames;
+
+    // Pre-size buffers before enabling processing (prevents cold-start crash when Oboe never ran).
+    inputBuffer_.assign(callbackFrameCount_, 0.0f);
+    outputBufferLeft_.assign(callbackFrameCount_, 0.0f);
+    outputBufferRight_.assign(callbackFrameCount_, 0.0f);
+    directLeft_.assign(callbackFrameCount_, 0.0f);
+    directRight_.assign(callbackFrameCount_, 0.0f);
+    rackInput_.assign(callbackFrameCount_, 0.0f);
+    chainInput_.assign(callbackFrameCount_, 0.0f);
+    session_.setSampleRate(sampleRate_);
+    vstSampleFrames_ = 0;
+    streamXRunBase_.store(0);
+    vstUnderrunBase_.store(chain_.getUnderrunCount());
+    debugLogFrames_ = 0;
+
+    uacStream_ = std::move(stream);
+
+    LOGI("startUsb(): activating chain at %.0f Hz, block=%u", sampleRate_, callbackFrameCount_);
+    chain_.setSampleRate(sampleRate_, callbackFrameCount_);
+    chain_.activate();
+
+    // Clear any transient xruns accumulated while chain_.activate() launched plugins/Wine.
+    uacStream_->resetXRunCount();
+    usbCurrentGain_ = usbOutputGain_.load(std::memory_order_relaxed);
+    isRunning_.store(true, std::memory_order_release);
+    LOGI("startUsb() EXIT tid=%ld Direct USB UAC%d started at %.0f Hz",
+         getTid(), status.uacVersion, sampleRate_);
+    return true;
+}
+
+bool AudioEngine::isUsbStreamAlive() const {
+    return uacStream_ && uacStream_->isRunning();
+}
+
+void AudioEngine::setUsbOutputGain(float gain) {
+    usbOutputGain_.store(std::clamp(gain, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+void AudioEngine::stop() {
+    LOGI("stop() entered tid=%ld isRunning_=%d hasUac=%d",
+         getTid(), isRunning_.load() ? 1 : 0, uacStream_ ? 1 : 0);
+
+    // Signal callbacks to stop immediately.
+    const bool wasRunning = isRunning_.exchange(false, std::memory_order_acq_rel);
+
+    // Unconditionally stop and join UAC RT thread BEFORE chain_.deactivate() and BEFORE
+    // returning (so Kotlin can safely close the USB fd). Runs even if !wasRunning
+    // (e.g., after a disconnect or half-started stream).
+    if (uacStream_) {
+        LOGI("stop() stopping UacStream");
+        uacStream_->stop();
+        uacStream_.reset();
+    }
+
     if (recorder_.isRecording()) {
         recorder_.stopRecording();
     }
 
-    // Signal callback to exit immediately so it does not touch chain_ or stream
-    // during teardown (avoids use-after-free / destroyed mutex in plugin chain or Oboe).
-    isRunning_ = false;
-    LOGI("stop() isRunning_=false set, calling chain_.deactivate()");
-
-    chain_.deactivate();
-    LOGI("stop() chain_.deactivate() done, calling closeStreams()");
+    if (wasRunning) {
+        LOGI("stop() calling chain_.deactivate()");
+        chain_.deactivate();
+    }
 
     closeStreams();
+    // The tracks stop with the engine, not to go on by themselves when it starts again
+    session_.stop();
+    metronome_.stop();
     LOGI("stop() done");
 }
 
@@ -116,6 +221,16 @@ bool AudioEngine::isRunning() const {
 
 AudioEngine::StreamInfo AudioEngine::getStreamInfo() const {
     StreamInfo info;
+    if (uacStream_) {
+        auto s = uacStream_->getStatus();
+        info.isUsbUac = true;
+        info.uacVersion = s.uacVersion;
+        info.usbBitDepth = static_cast<int32_t>(s.bitDepth);
+        info.usbCaptureChannels = static_cast<int32_t>(s.captureChannels);
+        info.usbPlaybackChannels = static_cast<int32_t>(s.playbackChannels);
+        info.framesPerBurst = static_cast<int32_t>(s.blockFrames);
+        return info;
+    }
     if (outputStream_) {
         info.isAAudio = outputStream_->getAudioApi() == oboe::AudioApi::AAudio;
         info.outputExclusive = outputStream_->getSharingMode() == oboe::SharingMode::Exclusive;
@@ -132,6 +247,9 @@ AudioEngine::StreamInfo AudioEngine::getStreamInfo() const {
 }
 
 double AudioEngine::getLatencyMs() const {
+    if (uacStream_) {
+        return uacStream_->getLatencyMs();
+    }
     if (!outputStream_) {
         return 0.0;
     }
@@ -162,17 +280,35 @@ float AudioEngine::getCpuLoad() const {
     return std::max(cpuLoad_.load(), vstCpuLoad_.load());
 }
 
-int32_t AudioEngine::getXRunCount() const {
-    int32_t oboeXruns = 0;
+int32_t AudioEngine::streamXRuns() const {
+    if (uacStream_) {
+        return uacStream_->getXRunCount();
+    }
     if (outputStream_) {
         auto result = outputStream_->getXRunCount();
-        oboeXruns = result ? result.value() : 0;
+        return result ? result.value() : 0;
     }
+    return 0;
+}
+
+int32_t AudioEngine::getXRunCount() const {
     /* Oboe-side xruns only happen when the audio thread itself misses a
      * deadline. VST plugins under wine zero-fill on their own (the audio
      * thread sees full buffers, just silent) — so Oboe never knows. Add
-     * the per-plugin underrun counter so the UI's "xruns" reflects both. */
-    return oboeXruns + vstUnderruns_.load();
+     * the chain's underrun count so the UI's "xruns" reflects both.
+     * A stream counter below its base has started over: a new stream.
+     * The chain's count only grows; its base is read first so a reset in
+     * between can't make it negative. */
+    const int32_t streamBase = streamXRunBase_.load();
+    const int32_t stream = streamXRuns();
+    const int32_t vstBase = vstUnderrunBase_.load();
+    const int32_t vst = chain_.getUnderrunCount();
+    return (stream >= streamBase ? stream - streamBase : stream) + (vst - vstBase);
+}
+
+void AudioEngine::resetXRunCount() {
+    streamXRunBase_.store(streamXRuns());
+    vstUnderrunBase_.store(chain_.getUnderrunCount());
 }
 
 bool AudioEngine::isInputClipping() const {
@@ -188,110 +324,280 @@ void AudioEngine::resetClipping() {
     outputClipping_.store(false);
 }
 
-// --- WAV playback ---
+// --- Playback session ---
 
-bool AudioEngine::loadWav(const std::string& path) {
+float AudioEngine::loadSessionTrack(int slot, const std::string& sourcePath,
+                                   const std::string& recordedPath, TrackTone tone,
+                                   float gain, float pan, double offsetSec) {
     if (!isRunning_) {
-        LOGE("loadWav: engine not running");
-        return false;
+        LOGE("loadSessionTrack: engine not running");
+        return 0.0f;
     }
-    wavPause();
-    std::vector<float> samples;
-    uint32_t fileRate = 44100;
-    uint32_t numChannels = 1;
-    if (!guitarrackcraft::readWavFile(path, samples, fileRate, numChannels)) {
-        return false;
-    }
-    // Convert to mono if stereo (samples are interleaved L,R,L,R,...)
-    std::vector<float> mono;
-    if (numChannels == 2) {
-        size_t numFrames = samples.size() / 2;
-        mono.resize(numFrames);
-        for (size_t i = 0; i < numFrames; ++i) {
-            mono[i] = (samples[i * 2] + samples[i * 2 + 1]) * 0.5f;
+    // The rate it is loaded at: a restart at another rate meanwhile makes setTrack refuse it
+    const float rate = session_.sampleRate();
+    auto load = [rate](const std::string& path) -> std::unique_ptr<TrackAudio> {
+        std::vector<float> samples;
+        uint32_t fileRate = 44100;
+        uint32_t numChannels = 1;
+        if (!guitarrackcraft::readWavFile(path, samples, fileRate, numChannels)) return nullptr;
+        auto track = TrackAudio::fromInterleaved(samples, numChannels, fileRate, rate);
+        if (track) {
+            LOGI("Track loaded: %zu frames, %zu channel(s) at %.0f Hz (from %u Hz, %u channel(s)): %s",
+                 track->frames(), track->channels.size(), rate, fileRate, numChannels,
+                 path.c_str());
         }
+        return track;
+    };
+    auto source = load(sourcePath);
+    if (!source) {
+        LOGE("loadSessionTrack: no audio in %s", sourcePath.c_str());
+        return 0.0f;
+    }
+    std::unique_ptr<TrackAudio> recorded;
+    if (!recordedPath.empty()) {
+        recorded = load(recordedPath);
+        if (!recorded) LOGE("loadSessionTrack: no audio in %s", recordedPath.c_str());
+    }
+    const auto offset = static_cast<int64_t>(std::llround(offsetSec * rate));
+    return session_.setTrack(slot, std::move(source), std::move(recorded), tone, gain, pan, offset) ? rate : 0.0f;
+}
+
+bool AudioEngine::startRecording(const std::string& rawPath, const std::string& processedPath,
+                                 bool awaitPlayback) {
+    session_.expectPlay(awaitPlayback);
+    recordMix_.store(false);
+    recordingPosition_.store(-1);
+    takeStartFrame_.store(kNoTakeStart);
+    takeArmed_.store(true);
+    return recorder_.startRecording(rawPath, processedPath, sampleRate_);
+}
+
+bool AudioEngine::startMixRecording(const std::string& rawPath, const std::string& mixPath) {
+    session_.expectPlay(true);
+    recordMix_.store(true);
+    recordingPosition_.store(-1);
+    takeStartFrame_.store(kNoTakeStart);
+    takeArmed_.store(true);
+    return recorder_.startRecording(rawPath, mixPath, sampleRate_);
+}
+
+double AudioEngine::getRecordingPositionSec() const {
+    const int64_t frame = recordingPosition_.load(std::memory_order_relaxed);
+    const float rate = session_.sampleRate();
+    return recorder_.isRecording() && frame >= 0 && rate > 0.0f
+        ? static_cast<double>(frame) / rate : std::numeric_limits<double>::quiet_NaN();
+}
+
+double AudioEngine::getTakeStartSec() const {
+    const int64_t frame = takeStartFrame_.load();
+    const float rate = session_.sampleRate();
+    return frame != kNoTakeStart && rate > 0.0f ? static_cast<double>(frame) / rate
+                                                : std::numeric_limits<double>::quiet_NaN();
+}
+
+double AudioEngine::getRoundTripLatencyMs() const {
+    if (uacStream_) {
+        return uacStream_->getLatencyMs();  // capture to playback already
+    }
+    if (inputStream_ && outputStream_) {
+        auto in = inputStream_->calculateLatencyMillis();
+        auto out = outputStream_->calculateLatencyMillis();
+        if (in && out) return in.value() + out.value();
+    }
+    return 2.0 * getLatencyMs();
+}
+
+void AudioEngine::processAudioBlock(const float* liveInputMono,
+                                    float* outLeft,
+                                    float* outRight,
+                                    int32_t numFrames) {
+    // Session tracks: those with the Rack tone go into the rack with the
+    // live input (Oboe mic / Direct USB UAC); the others are mixed in after.
+    const bool buffersFit = static_cast<size_t>(numFrames) <= directLeft_.size() &&
+                            static_cast<size_t>(numFrames) <= chainInput_.size();
+    // A take starting is seen before rendering: tracks switched out of the
+    // rack for it were switched before it was armed, so this render plays
+    // them so. It waits for them to fade out of the rack (below).
+    const bool recording = recorder_.isRecording();
+    if (takeArmed_.load(std::memory_order_relaxed) && takeArmed_.exchange(false)) {
+        takeFramesFed_ = 0;
+        takeAnchored_ = false;
+        takeSettling_ = true;
+    }
+    PlaybackSession::Block session;
+    if (buffersFit) {
+        session = session_.render(directLeft_.data(), directRight_.data(), rackInput_.data(), numFrames);
+    }
+    const bool rackTracks = session.active && session.rack;
+    const bool directTracks = session.active && session.direct;
+
+    const float liveTarget = liveGainTarget_.load(std::memory_order_relaxed);
+    const float* activeInput = liveInputMono;
+    if (buffersFit && (rackTracks || liveGain_ != 1.0f || liveTarget != 1.0f)) {
+        const float maxStep = 1.0f / std::max(1.0f, sampleRate_ * PlaybackSession::kFadeSeconds);
+        float* in = chainInput_.data();
+        for (int32_t i = 0; i < numFrames; ++i) {
+            const float diff = liveTarget - liveGain_;
+            if (diff != 0.0f) {
+                liveGain_ = std::fabs(diff) <= maxStep ? liveTarget : liveGain_ + (diff > 0.0f ? maxStep : -maxStep);
+            }
+            in[i] = liveInputMono[i] * liveGain_ + (rackTracks ? rackInput_[i] : 0.0f);
+        }
+        activeInput = in;
+    }
+
+    // Input peak metering and clipping
+    float inputPeak = 0.0f;
+    bool inputClip = false;
+    for (int32_t i = 0; i < numFrames; ++i) {
+        float s = std::fabs(activeInput[i]);
+        if (s > inputPeak) inputPeak = s;
+        if (s >= kClippingThreshold) inputClip = true;
+    }
+    inputPeakHold_ = std::max(inputPeak, inputPeakHold_ * kPeakDecay);
+    inputPeakLevel_.store(inputPeakHold_);
+    if (inputClip) inputClipping_.store(true);
+
+    // Set up input pointers (mono guitar input -> stereo)
+    inputPtrs_[0] = activeInput;
+    inputPtrs_[1] = activeInput;
+
+    // Set up output pointers
+    outputPtrs_[0] = outLeft;
+    outputPtrs_[1] = outRight;
+
+    // Skip chain processing when bypassed (during preset load)
+    if (chainBypass_.load()) {
+        std::memcpy(outLeft, activeInput, static_cast<size_t>(numFrames) * sizeof(float));
+        std::memcpy(outRight, activeInput, static_cast<size_t>(numFrames) * sizeof(float));
     } else {
-        mono = std::move(samples);
+        // Process through plugin chain (measure CPU time)
+        double bufferDurationMs = (numFrames / static_cast<double>(sampleRate_)) * 1000.0;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        chain_.process(inputPtrs_, outputPtrs_, numFrames);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double processMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        float load = static_cast<float>(processMs / bufferDurationMs);
+        if (load > 1.0f) load = 1.0f;
+
+        /* Sample subprocess (wine VST) CPU every ~1s of audio frames
+         * (independent of block size). */
+        vstSampleFrames_ += static_cast<uint32_t>(numFrames);
+        uint32_t sampleInterval = sampleRate_ > 0.0f ? static_cast<uint32_t>(sampleRate_) : 48000u;
+        if (vstSampleFrames_ >= sampleInterval) {
+            vstSampleFrames_ = 0;
+            struct timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t nowNs = (uint64_t)ts.tv_sec * 1'000'000'000ULL + ts.tv_nsec;
+            uint64_t totalDeltaJiffies = 0;
+            const size_t n = chain_.getSize();
+            for (size_t i = 0; i < n; ++i) {
+                guitarrackcraft::IPlugin* p = chain_.getPlugin((int)i);
+                if (!p) continue;
+                int pid = p->getSubprocessPid();
+                if (pid <= 0) continue;
+                char path[64];
+                std::snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+                FILE* f = std::fopen(path, "r");
+                if (!f) continue;
+                char buf[512];
+                size_t got = std::fread(buf, 1, sizeof(buf) - 1, f);
+                std::fclose(f);
+                if (got == 0) continue;
+                buf[got] = 0;
+                char* p2 = std::strrchr(buf, ')');
+                if (!p2) continue;
+                unsigned long long fields[16] = {0};
+                int read = std::sscanf(p2 + 1,
+                    " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+                    &fields[13], &fields[14]);
+                if (read != 2) continue;
+                uint64_t cur = fields[13] + fields[14];
+                auto it = vstLastJiffies_.find(pid);
+                if (it != vstLastJiffies_.end()) {
+                    totalDeltaJiffies += cur - it->second;
+                    it->second = cur;
+                } else {
+                    vstLastJiffies_[pid] = cur;
+                }
+            }
+            if (vstLastSampleNs_ > 0 && nowNs > vstLastSampleNs_) {
+                uint64_t elapsedNs = nowNs - vstLastSampleNs_;
+                long clk = sysconf(_SC_CLK_TCK);
+                if (clk <= 0) clk = 100;
+                double secs = (double)elapsedNs / 1.0e9;
+                double frac = ((double)totalDeltaJiffies / (double)clk) / secs;
+                if (frac > 1.0) frac = 1.0;
+                vstCpuLoad_.store((float)frac);
+            }
+            vstLastSampleNs_ = nowNs;
+        }
+        cpuLoad_.store(load);
     }
-    wavBuffer_.clear();
-    resampleToEngineRate(mono, fileRate, wavBuffer_);
-    wavLengthFrames_ = wavBuffer_.size();
-    wavPositionFrames_.store(0);
-    wavPlaying_.store(false);
-    LOGI("WAV loaded: %zu frames at %.0f Hz (from %u Hz)", wavLengthFrames_, sampleRate_, fileRate);
-    return true;
-}
 
-void AudioEngine::unloadWav() {
-    wavPlaying_.store(false);
-    wavBuffer_.clear();
-    wavLengthFrames_ = 0;
-    wavPositionFrames_.store(0);
-}
-
-void AudioEngine::wavPlay() {
-    if (!wavBuffer_.empty()) {
-        wavPlaying_.store(true);
+    // Feed recorder (lock-free ring buffer write) with the rack's input and
+    // output: the guitar alone, so takes can be layered. A mix being
+    // recorded gets the output with the direct tracks, below.
+    if (takeSettling_ && !session.rackLeaving) takeSettling_ = false;
+    const bool feeding = recording && !takeSettling_;
+    const bool settling = recording && takeSettling_;
+    const int64_t takeFrame = feeding ? takeFramesFed_ : -1;
+    const bool recordMix = recordMix_.load(std::memory_order_relaxed);
+    if (feeding) {
+        if (!takeAnchored_ && session.playingFrames > 0) {
+            // Frames fed before the transport started were played over its start
+            takeStartFrame_.store(session.startFrame - takeFramesFed_);
+            takeAnchored_ = true;
+        }
+        takeFramesFed_ += numFrames;
+        if (!recordMix) recorder_.feedAudio(activeInput, outLeft, outRight, numFrames);
     }
-}
 
-void AudioEngine::wavPause() {
-    wavPlaying_.store(false);
-}
-
-void AudioEngine::wavSeekToFrame(size_t frame) {
-    size_t end = wavLengthFrames_;
-    if (end > 0 && frame > end) {
-        frame = end;
+    if (directTracks) {
+        for (int32_t i = 0; i < numFrames; ++i) {
+            outLeft[i] += directLeft_[i];
+            outRight[i] += directRight_[i];
+        }
     }
-    wavPositionFrames_.store(frame);
-}
+    if (feeding && recordMix) recorder_.feedAudio(activeInput, outLeft, outRight, numFrames);
 
-double AudioEngine::getWavDurationSec() const {
-    if (sampleRate_ <= 0.0f || wavLengthFrames_ == 0) return 0.0;
-    return static_cast<double>(wavLengthFrames_) / sampleRate_;
-}
-
-double AudioEngine::getWavPositionSec() const {
-    if (sampleRate_ <= 0.0f) return 0.0;
-    return static_cast<double>(wavPositionFrames_.load()) / sampleRate_;
-}
-
-bool AudioEngine::isWavPlaying() const {
-    return wavPlaying_.load();
-}
-
-bool AudioEngine::isWavLoaded() const {
-    return !wavBuffer_.empty();
-}
-
-
-void AudioEngine::resampleToEngineRate(const std::vector<float>& src,
-                                       uint32_t srcRate,
-                                       std::vector<float>& dst) {
-    if (src.empty() || sampleRate_ <= 0.0f) {
-        dst.clear();
-        return;
+    // Monitor only, after both the guitar and mix recording taps.
+    const auto monitor = metronome_.mix(outLeft, outRight, numFrames, sampleRate_,
+                                        session, takeFrame, settling);
+    if (recording) recordingPosition_.store(monitor.recordingPosition, std::memory_order_relaxed);
+    // A first take played to the click has a timing reference too. Keep
+    // this provisional so later playback can still anchor the take.
+    if (monitor.standaloneClick && !recordMix && !takeAnchored_ &&
+        takeStartFrame_.load(std::memory_order_relaxed) == kNoTakeStart) {
+        takeStartFrame_.store(0);
     }
-    if (static_cast<float>(srcRate) == sampleRate_) {
-        dst = src;
-        return;
+
+    // Output peak metering
+    float outputPeak = 0.0f;
+    bool outputClip = false;
+    for (int32_t i = 0; i < numFrames; ++i) {
+        float s = std::max(std::fabs(outLeft[i]), std::fabs(outRight[i]));
+        if (s > outputPeak) outputPeak = s;
+        if (s >= kClippingThreshold) outputClip = true;
     }
-    double ratio = sampleRate_ / static_cast<double>(srcRate);
-    size_t outFrames = static_cast<size_t>(std::round(src.size() * ratio));
-    if (outFrames == 0) {
-        dst.clear();
-        return;
-    }
-    dst.resize(outFrames);
-    for (size_t i = 0; i < outFrames; ++i) {
-        double srcIdx = i / ratio;
-        size_t j = static_cast<size_t>(srcIdx);
-        float frac = static_cast<float>(srcIdx - j);
-        if (j + 1 >= src.size()) {
-            dst[i] = src[src.size() - 1];
+    outputPeakHold_ = std::max(outputPeak, outputPeakHold_ * kPeakDecay);
+    outputPeakLevel_.store(outputPeakHold_);
+    if (outputClip) outputClipping_.store(true);
+
+    // Rate-limited debug: input/output levels (once per second by frame count, zero clock syscalls)
+    debugLogFrames_ += static_cast<uint32_t>(numFrames);
+    uint32_t logInterval = sampleRate_ > 0.0f ? static_cast<uint32_t>(sampleRate_) : 48000u;
+    if (debugLogFrames_ >= logInterval) {
+        debugLogFrames_ = 0;
+        const char* track = !session.active ? "off"
+            : rackTracks ? (directTracks ? "rack+mix" : "rack") : "mix";
+        if (uacStream_) {
+            LOGI("processAudioBlock: source=UAC tracks=%s numFrames=%d inPeak=%.4f outPeak=%.4f uacXruns=%d vstUnder=%d",
+                 track, numFrames, inputPeak, outputPeak,
+                 uacStream_->getXRunCount(), chain_.getUnderrunCount());
         } else {
-            dst[i] = src[j] * (1.0f - frac) + src[j + 1] * frac;
+            LOGI("processAudioBlock: source=mic tracks=%s numFrames=%d inPeak=%.4f outPeak=%.4f",
+                 track, numFrames, inputPeak, outputPeak);
         }
     }
 }
@@ -326,201 +632,48 @@ oboe::DataCallbackResult AudioEngine::onAudioReady(
         return oboe::DataCallbackResult::Continue;
     }
 
-    // Input source: WAV playback or microphone
-    const bool useWav = wavPlaying_.load() && !wavBuffer_.empty();
-    if (useWav) {
-        size_t pos = wavPositionFrames_.load();
-        size_t len = wavLengthFrames_;
-        size_t toCopy = std::min(static_cast<size_t>(numFrames), len > pos ? len - pos : 0);
-        if (toCopy > 0) {
-            std::memcpy(inputBuffer_.data(), wavBuffer_.data() + pos, toCopy * sizeof(float));
-            wavPositionFrames_.store(pos + toCopy);
-        }
-        if (toCopy < static_cast<size_t>(numFrames)) {
-            std::memset(inputBuffer_.data() + toCopy, 0, (numFrames - toCopy) * sizeof(float));
-            wavPlaying_.store(false);
-        }
-    } else {
-        int32_t framesRead = 0;
-        if (inputStream_) {
-            auto result = inputStream_->read(inputBuffer_.data(), numFrames, 0);
-            if (result == oboe::Result::OK) {
-                framesRead = result.value();
-            }
-        }
-        if (framesRead < numFrames) {
-            std::memset(inputBuffer_.data() + framesRead, 0, (numFrames - framesRead) * sizeof(float));
+    // Clamp to pre-allocated buffer capacity (no heap allocation on RT thread).
+    const int32_t bufCap = static_cast<int32_t>(
+        std::min({inputBuffer_.size(), outputBufferLeft_.size(), outputBufferRight_.size()}));
+    const int32_t procFrames = std::min(numFrames, bufCap);
+
+    // Read live input (zero-pad short reads before processing). Also while it
+    // is muted: that keeps the input stream drained.
+    int32_t framesRead = 0;
+    if (inputStream_) {
+        auto result = inputStream_->read(inputBuffer_.data(), procFrames, 0);
+        if (result == oboe::Result::OK) {
+            framesRead = result.value();
         }
     }
-
-    // Input peak metering and clipping
-    float inputPeak = 0.0f;
-    bool inputClip = false;
-    for (int32_t i = 0; i < numFrames; ++i) {
-        float s = std::fabs(inputBuffer_[i]);
-        if (s > inputPeak) inputPeak = s;
-        if (s >= kClippingThreshold) inputClip = true;
-    }
-    inputPeakHold_ = std::max(inputPeak, inputPeakHold_ * kPeakDecay);
-    inputPeakLevel_.store(inputPeakHold_);
-    if (inputClip) inputClipping_.store(true);
-
-    // Rate-limited debug: input source and level (once per second)
-    {
-        static auto lastLog = std::chrono::steady_clock::now();
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<double>(now - lastLog).count() >= 1.0) {
-            lastLog = now;
-            LOGI("onAudioReady: source=%s numFrames=%d inputPeak=%.4f",
-                 useWav ? "WAV" : "mic", numFrames, inputPeak);
-        }
+    if (framesRead < procFrames) {
+        std::memset(inputBuffer_.data() + framesRead, 0,
+                    static_cast<size_t>(procFrames - framesRead) * sizeof(float));
     }
 
-    // Ensure buffers are large enough
-    if (inputBuffer_.size() < static_cast<size_t>(numFrames)) {
-        inputBuffer_.resize(numFrames);
-    }
-    if (outputBufferLeft_.size() < static_cast<size_t>(numFrames)) {
-        outputBufferLeft_.resize(numFrames);
-        outputBufferRight_.resize(numFrames);
-    }
+    processAudioBlock(inputBuffer_.data(),
+                      outputBufferLeft_.data(),
+                      outputBufferRight_.data(),
+                      procFrames);
 
-    // Set up input pointers (mono guitar input -> stereo)
-    inputPtrs_[0] = inputBuffer_.data();
-    inputPtrs_[1] = inputBuffer_.data();  // Duplicate mono to stereo
-
-    // Set up output pointers (always process into our buffers for metering)
+    // Copy to output (stereo: interleave; mono: mix)
     float* outputData = static_cast<float*>(audioData);
     int32_t numChannels = audioStream->getChannelCount();
-    outputPtrs_[0] = outputBufferLeft_.data();
-    outputPtrs_[1] = outputBufferRight_.data();
-
-    // Skip chain processing when bypassed (during preset load) or WAV bypass active
-    if (chainBypass_.load() || (useWav && wavBypassChain_.load())) {
-        for (int32_t ch = 0; ch < 2; ++ch) {
-            std::memcpy(outputPtrs_[ch], inputPtrs_[ch],
-                        numFrames * sizeof(float));
-        }
-    } else {
-        // Process through plugin chain (measure CPU time)
-        double bufferDurationMs = (numFrames / static_cast<double>(sampleRate_)) * 1000.0;
-        auto t0 = std::chrono::high_resolution_clock::now();
-        chain_.process(inputPtrs_, outputPtrs_, numFrames);
-        auto t1 = std::chrono::high_resolution_clock::now();
-        double processMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        float load = static_cast<float>(processMs / bufferDurationMs);
-        if (load > 1.0f) load = 1.0f;
-
-        /* Sample subprocess (wine VST) CPU + xruns every ~1s of audio
-         * callbacks. The plain cpuLoad_ measurement above misses VST work
-         * entirely because the wine subprocess runs in a different
-         * address space — getCpuLoad() returns ~1% with a CPU-pinned
-         * Helix Native loaded. Sampling rate is human-display rate, not
-         * audio rate, so once per second is plenty. */
-        constexpr uint32_t kSampleEveryNCallbacks = 100;
-        if (++vstSampleCounter_ >= kSampleEveryNCallbacks) {
-            vstSampleCounter_ = 0;
-            struct timespec ts{};
-            clock_gettime(CLOCK_MONOTONIC, &ts);
-            uint64_t nowNs = (uint64_t)ts.tv_sec * 1'000'000'000ULL + ts.tv_nsec;
-            uint64_t totalDeltaJiffies = 0;
-            int32_t totalUnderruns = 0;
-            const size_t n = chain_.getSize();
-            for (size_t i = 0; i < n; ++i) {
-                guitarrackcraft::IPlugin* p = chain_.getPlugin((int)i);
-                if (!p) continue;
-                totalUnderruns += p->getUnderrunCount();
-                int pid = p->getSubprocessPid();
-                if (pid <= 0) continue;
-                /* /proc/<pid>/stat fields utime (14) + stime (15) are
-                 * cumulative jiffies (typically 100Hz on Android) since
-                 * subprocess start. Read both, sum, diff against last
-                 * sample to derive jiffies-per-wall-second. */
-                char path[64];
-                std::snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-                FILE* f = std::fopen(path, "r");
-                if (!f) continue;
-                char buf[512];
-                size_t got = std::fread(buf, 1, sizeof(buf) - 1, f);
-                std::fclose(f);
-                if (got == 0) continue;
-                buf[got] = 0;
-                /* Skip past "comm" (in parens — name can contain spaces),
-                 * then we're at field 3 (state). utime is field 14,
-                 * stime is field 15. */
-                char* p2 = std::strrchr(buf, ')');
-                if (!p2) continue;
-                unsigned long long fields[16] = {0};
-                int read = std::sscanf(p2 + 1,
-                    " %*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
-                    &fields[13], &fields[14]);
-                if (read != 2) continue;
-                uint64_t cur = fields[13] + fields[14];
-                auto it = vstLastJiffies_.find(pid);
-                if (it != vstLastJiffies_.end()) {
-                    totalDeltaJiffies += cur - it->second;
-                    it->second = cur;
-                } else {
-                    vstLastJiffies_[pid] = cur;
-                }
-            }
-            if (vstLastSampleNs_ > 0 && nowNs > vstLastSampleNs_) {
-                uint64_t elapsedNs = nowNs - vstLastSampleNs_;
-                /* sysconf(_SC_CLK_TCK) is the jiffies-per-second on this
-                 * system; on Android it's 100. Compute fraction of one
-                 * CPU's wall time the subprocesses used in aggregate. */
-                long clk = sysconf(_SC_CLK_TCK);
-                if (clk <= 0) clk = 100;
-                double secs = (double)elapsedNs / 1.0e9;
-                double frac = ((double)totalDeltaJiffies / (double)clk) / secs;
-                if (frac > 1.0) frac = 1.0;
-                vstCpuLoad_.store((float)frac);
-            }
-            vstLastSampleNs_ = nowNs;
-            vstUnderruns_.store(totalUnderruns);
-        }
-        cpuLoad_.store(load);
-    }
-
-    // Output peak metering (from buffers we wrote to)
-    float outputPeak = 0.0f;
-    bool outputClip = false;
-    for (int32_t i = 0; i < numFrames; ++i) {
-        float s = std::max(std::fabs(outputBufferLeft_[i]), std::fabs(outputBufferRight_[i]));
-        if (s > outputPeak) outputPeak = s;
-        if (s >= kClippingThreshold) outputClip = true;
-    }
-    outputPeakHold_ = std::max(outputPeak, outputPeakHold_ * kPeakDecay);
-    outputPeakLevel_.store(outputPeakHold_);
-    if (outputClip) outputClipping_.store(true);
-
-    // Feed recorder (lock-free ring buffer write)
-    if (recorder_.isRecording()) {
-        recorder_.feedAudio(inputBuffer_.data(),
-                            outputBufferLeft_.data(),
-                            outputBufferRight_.data(),
-                            numFrames);
-    }
-
-    // Rate-limited debug: output level (once per second)
-    {
-        static auto lastLogOut = std::chrono::steady_clock::now();
-        auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration<double>(now - lastLogOut).count() >= 1.0) {
-            lastLogOut = now;
-            LOGI("onAudioReady: outputPeak=%.4f", outputPeak);
-        }
-    }
-
-    // Copy to output (stereo: deinterleave; mono: mix)
     if (numChannels == 2) {
-        for (int32_t i = 0; i < numFrames; ++i) {
+        for (int32_t i = 0; i < procFrames; ++i) {
             outputData[i * 2] = outputBufferLeft_[i];
             outputData[i * 2 + 1] = outputBufferRight_[i];
         }
+        for (int32_t i = procFrames; i < numFrames; ++i) {
+            outputData[i * 2] = 0.0f;
+            outputData[i * 2 + 1] = 0.0f;
+        }
     } else {
-        for (int32_t i = 0; i < numFrames; ++i) {
+        for (int32_t i = 0; i < procFrames; ++i) {
             outputData[i] = (outputBufferLeft_[i] + outputBufferRight_[i]) * 0.5f;
+        }
+        for (int32_t i = procFrames; i < numFrames; ++i) {
+            outputData[i] = 0.0f;
         }
     }
 
@@ -537,6 +690,8 @@ void AudioEngine::onErrorBeforeClose(oboe::AudioStream* oboeStream, oboe::Result
 void AudioEngine::onErrorAfterClose(oboe::AudioStream* oboeStream, oboe::Result error) {
     LOGE("onErrorAfterClose tid=%ld stream=%p error=%s", getTid(), static_cast<void*>(oboeStream), oboe::convertToText(error));
     isRunning_ = false;
+    session_.stop();
+    metronome_.stop();
     // Do NOT reset() the stream here. The underlying AAudio stream is already closed by
     // Oboe/the system (e.g. AudioBoost cancelling boost can trigger this). If we run
     // outputStream_.reset() on this thread, the destructor (~AAudioLoader) runs while
@@ -699,11 +854,21 @@ bool AudioEngine::createAudioStreams(float sampleRate) {
         return false;
     }
 
-    // Allocate buffers
-    int32_t bufferSize = outputStream_->getBufferSizeInFrames();
-    inputBuffer_.resize(bufferSize);
-    outputBufferLeft_.resize(bufferSize);
-    outputBufferRight_.resize(bufferSize);
+    // Allocate buffers (generous capacity so RT callback never reallocates)
+    int32_t bufferSize = std::max({
+        outputStream_->getBufferCapacityInFrames(),
+        outputStream_->getBufferSizeInFrames(),
+        static_cast<int32_t>(callbackFrameCount_),
+        2048
+    });
+    inputBuffer_.assign(bufferSize, 0.0f);
+    outputBufferLeft_.assign(bufferSize, 0.0f);
+    outputBufferRight_.assign(bufferSize, 0.0f);
+    directLeft_.assign(bufferSize, 0.0f);
+    directRight_.assign(bufferSize, 0.0f);
+    rackInput_.assign(bufferSize, 0.0f);
+    chainInput_.assign(bufferSize, 0.0f);
+    session_.setSampleRate(sampleRate_);
 
     LOGI("Audio streams created: %d Hz, buffer size: %d frames", 
          static_cast<int>(sampleRate_), bufferSize);

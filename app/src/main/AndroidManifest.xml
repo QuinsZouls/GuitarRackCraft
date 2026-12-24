@@ -22,6 +22,7 @@
 
     <uses-feature android:name="android.hardware.touchscreen" android:required="true" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -55,7 +56,6 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="guitarrackcraft" android:host="tone3000auth" />
-                <data android:scheme="guitarrackcraft" android:host="tone3000select" />
             </intent-filter>
         </activity>
         <provider

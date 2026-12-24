@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.file.Files
 import java.util.zip.GZIPInputStream
 
 /**
@@ -86,8 +87,8 @@ object WineSetup {
     )
 
     /** Written once this APK install's runtime files (ELF links, PE assets,
-     *  NLS/Turnip/Mesa) are in place; holds nativeLibraryDir, so a marker left
-     *  by a previous install is never trusted. WineHostProcess (native) waits
+     *  NLS/Turnip/Mesa and VST hosts) are in place. It holds nativeLibraryDir,
+     *  so a previous install's marker is never trusted. WineHostProcess waits
      *  for it before forking wine — keep the name in sync with
      *  WineHostProcess.cpp. */
     private const val READY_MARKER = ".vstpoc-ready"
@@ -133,7 +134,7 @@ object WineSetup {
 
         val t0 = System.currentTimeMillis()
         val readyMarker = File(wineRoot, READY_MARKER)
-        readyMarker.delete()
+        Files.deleteIfExists(readyMarker.toPath())
         try {
             val manifest = WineRuntimeManifest.load(ctx)
             applyElfSymlinks(wineRoot, nativeLibDir, manifest)
@@ -145,6 +146,7 @@ object WineSetup {
                 extractTurnipLibs(ctx, wineRoot)
                 extractMesaZinkLibs(ctx, wineRoot)
             }
+            stageVstHosts(ctx)
             // Runtime files are complete: let native wine launches proceed. The
             // seeders below only touch prefixes, so a failing one can't block wine.
             val tmp = File(wineRoot, "$READY_MARKER.tmp")
@@ -156,11 +158,13 @@ object WineSetup {
         }
         // DO NOT extract wine.inf. Its DefaultInstall → RegisterDlls phase
         // spins forever under FEX (shell32's DllRegisterServer loops in COM
-        // apartment init), and the parts we actually need aren't in it anyway:
-        // RegisterDlls only registers shell/media/IE/.NET COM classes our VST
-        // hosting never uses, and IRemUnknown (the one cross-process proxy/stub
+        // apartment init), and we need little of it: RegisterDlls mostly
+        // registers media/IE/.NET COM classes our VST hosting never uses, and
+        // IRemUnknown (the one cross-process proxy/stub
         // the iLok install needs) is NOT in wine.inf at all. We seed the few
         // real OLE/DCOM marshalers directly instead — see seedOleMarshalers().
+        // The classes installers do use (ShellLink, script engines, …) go only
+        // into installer/manager prefixes — see seedComRegistrations().
         // Keeping wine.inf out of share/wine also makes the lazy prefix-update
         // path a no-op, the behavior the working baseline relied on.
         File(wineRoot, "share/wine/wine.inf").delete()
@@ -237,6 +241,32 @@ object WineSetup {
             wineDllPath = File(wineRoot, "lib/wine/aarch64-windows"),
             nativeLibraryDir = nativeLibDir,
         )
+    }
+
+    // Rack restore can launch Wine as soon as READY_MARKER appears. Later
+    // setup calls must also preserve any executable already mapped by Wine.
+    private fun stageVstHosts(ctx: Context) {
+        // build-all.sh permits builds without the VST3 SDK. Only absence
+        // from the APK is optional. Opening a listed host must still succeed.
+        val assets = checkNotNull(ctx.assets.list("")) { "Cannot list VST host assets" }
+        for (name in listOf("vst_host.exe", "vst_host_x86.exe", "vst3_host.exe")) {
+            val host = File(ctx.filesDir, name)
+            if (name == "vst3_host.exe" && name !in assets) {
+                Files.deleteIfExists(host.toPath())
+                continue
+            }
+            val tmp = File.createTempFile(name, ".tmp", ctx.filesDir)
+            try {
+                ctx.assets.open(name).use { input ->
+                    tmp.outputStream().use { output ->
+                        check(input.copyTo(output) > 0) { "Empty VST host asset: $name" }
+                    }
+                }
+                Os.rename(tmp.absolutePath, host.absolutePath)
+            } finally {
+                tmp.delete()
+            }
+        }
     }
 
     /** Extract `wine-fex-nls.tar.gz` from assets into <wineRoot>/share/wine.
@@ -1026,6 +1056,44 @@ object WineSetup {
         // leading newline separates them from the file's last section.
         systemReg.appendText("\n" + reg)
         Log.i(TAG, "seeded OLE/DCOM marshalers (${reg.length} bytes) in ${winePrefix.name}/system.reg")
+    }
+
+    /** Register the COM classes, ProgIDs and type libraries of the wine DLLs that
+     *  installers and their custom actions create: ShellLink (the shortcuts every
+     *  Inno/NSIS/MSI installer makes), TaskbarList, Shell.Application, the
+     *  VBScript/JScript engines plus the MSI Session typelib (script custom
+     *  actions), Scripting.FileSystemObject, ADODB.Stream, MSXML, WMI
+     *  (WbemLocator, winmgmts:), WinHttpRequest, the HNetCfg firewall objects
+     *  and InternetShortcut. CLSIDs go in both the 64-bit and the Wow6432Node
+     *  (32-bit) view.
+     *
+     *  Same root cause as [seedComClasses]: wine.inf's RegisterDlls never runs.
+     *  The 32-bit Gateway installer's CoCreateInstance(CLSID_ShellLink) failed
+     *  "class not registered" for every shortcut. Data: res/raw/com_classes.reg,
+     *  generated by scripts/gen-com-classes-reg.py from the DLLs' own
+     *  WINE_REGISTRY scripts.
+     *
+     *  Only for prefixes an installer or manager runs in, right before it runs
+     *  (wineserver down): not the base or imported-plugin prefixes, so working
+     *  plugins don't see new WMI/MSXML/script classes (copy-protection
+     *  fingerprints). Plugins installed by an .exe run in that prefix or a
+     *  clone of it, as on desktop wine. The marker is the .reg's last line, a
+     *  sentinel carrying a hash of the data, so an interrupted append or
+     *  regenerated data is appended again. */
+    fun seedComRegistrations(ctx: Context, winePrefix: File) {
+        val systemReg = File(winePrefix, "system.reg")
+        if (!systemReg.exists()) return
+        val reg = try {
+            ctx.resources.openRawResource(com.varcain.vsthost.R.raw.com_classes)
+                .bufferedReader().use { it.readText() }
+        } catch (e: Exception) {
+            Log.w(TAG, "seedComRegistrations: com_classes raw resource missing: ${e.message}")
+            return
+        }
+        val marker = reg.trimEnd().substringAfterLast('\n')
+        if (systemReg.readText().contains(marker)) return
+        systemReg.appendText("\n" + reg)
+        Log.i(TAG, "seeded COM class registrations (${reg.length} bytes) in ${winePrefix.name}/system.reg")
     }
 
     /** Seed the `Cryptography\OID` function table (+ Provider Types) — 194 OID

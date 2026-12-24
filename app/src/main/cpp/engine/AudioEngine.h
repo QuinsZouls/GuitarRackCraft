@@ -22,12 +22,16 @@
 
 #include <oboe/Oboe.h>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include "plugin/PluginChain.h"
 #include "AudioRecorder.h"
+#include "Metronome.h"
+#include "PlaybackSession.h"
+#include "usb/UacStream.h"
 
 namespace guitarrackcraft {
 
@@ -47,6 +51,25 @@ public:
      */
     bool start(float sampleRate = 48000.0f, int32_t inputDeviceId = 0,
                int32_t outputDeviceId = 0, int32_t bufferFrames = 0);
+
+    /**
+     * Start audio processing using userspace USB Audio Class (UAC 1.0/2.0).
+     * Caller owns usbFd and must keep it open until stop() returns.
+     */
+    bool startUsb(int usbFd, const uint8_t* rawDescriptors, size_t descriptorsLen,
+                  float sampleRate = 48000.0f, int32_t bufferFrames = 0,
+                  int32_t inputChannel = 0);
+
+    /**
+     * True if a Direct USB UAC stream is active and its RT thread is still alive.
+     */
+    bool isUsbStreamAlive() const;
+
+    /**
+     * Set Direct USB Audio output gain (0.0–1.0), smoothly ramped on the RT thread.
+     * Used to mirror Android's hardware media volume buttons when bypassing AudioFlinger.
+     */
+    void setUsbOutputGain(float gain);
 
     /**
      * Stop audio processing.
@@ -83,6 +106,12 @@ public:
         bool outputMMap = false;       // MMAP used (lowest path)
         bool outputCallback = true;    // Using data callback
         int32_t framesPerBurst = 0;    // Hardware burst size
+        // Direct USB UAC fields
+        bool isUsbUac = false;
+        int32_t uacVersion = 0;        // 1 or 2
+        int32_t usbBitDepth = 0;       // 16, 24, or 32
+        int32_t usbCaptureChannels = 0;
+        int32_t usbPlaybackChannels = 0;
     };
 
     /**
@@ -111,9 +140,13 @@ public:
     float getCpuLoad() const;
 
     /**
-     * Get cumulative audio xrun (underrun/overrun) count from the output stream.
+     * Get the audio xrun (underrun/overrun) count from the output stream,
+     * plus the Wine VST underruns, since start or the last resetXRunCount().
      */
     int32_t getXRunCount() const;
+
+    /** Counts xruns from zero again (call when user taps to reset). */
+    void resetXRunCount();
 
     /**
      * True if input has clipped (peak >= 0.99).
@@ -135,35 +168,53 @@ public:
      * to prevent the audio thread from processing a partially-built chain.
      */
     void setChainBypass(bool bypass) { chainBypass_.store(bypass); }
-    void setWavBypassChain(bool bypass) { wavBypassChain_.store(bypass); }
 
     /**
      * Get the audio recorder for real-time recording of raw input and processed output.
      */
     AudioRecorder& getRecorder() { return recorder_; }
-
-    // --- WAV real-time playback ---
-
-    /**
-     * Load a WAV file for playback. Engine must be running (sample rate known).
-     * Converts to mono and resamples to engine rate.
-     * @return true on success
-     */
-    bool loadWav(const std::string& path);
+    Metronome& getMetronome() { return metronome_; }
 
     /**
-     * Unload the current WAV and stop playback.
+     * Starts recording what goes into the rack (raw, mono) and what comes out
+     * of it (processed, stereo), before the session's direct tracks are mixed
+     * in: a take of the guitar alone.
      */
-    void unloadWav();
+    bool startRecording(const std::string& rawPath, const std::string& processedPath,
+                        bool awaitPlayback = false);
 
-    void wavPlay();
-    void wavPause();
-    void wavSeekToFrame(size_t frame);
+    /**
+     * Starts recording the whole output, the session's direct tracks mixed
+     * in, as the processed file (raw is the rack's input): a mix, bounced.
+     */
+    bool startMixRecording(const std::string& rawPath, const std::string& mixPath);
 
-    double getWavDurationSec() const;
-    double getWavPositionSec() const;
-    bool isWavPlaying() const;
-    bool isWavLoaded() const;
+    /**
+     * Timeline position (seconds) the recording in progress starts at:
+     * before 0 when started just before the transport at 0. A standalone
+     * click anchors at zero. NaN without playback or an audible click.
+     */
+    double getTakeStartSec() const;
+    double getRecordingPositionSec() const;
+
+    /** Input plus output latency, to place a take where it was played. */
+    double getRoundTripLatencyMs() const;
+
+    // --- Playback session (tracks to play along with) ---
+
+    PlaybackSession& getSession() { return session_; }
+
+    /**
+     * Loads a WAV into a session slot, resampled to the engine rate, with a
+     * take's processed WAV (recordedPath, may be empty) for the Recorded tone.
+     * The engine must be running (sample rate known). Returns the rate it
+     * was loaded at, 0 if it wasn't.
+     */
+    float loadSessionTrack(int slot, const std::string& sourcePath, const std::string& recordedPath,
+                          TrackTone tone, float gain, float pan, double offsetSec);
+
+    /** Mutes the live input where it goes into the rack, ramped. */
+    void setLiveMuted(bool muted) { liveGainTarget_.store(muted ? 0.0f : 1.0f); }
 
     // Oboe AudioStreamCallback implementation
     oboe::DataCallbackResult onAudioReady(
@@ -177,6 +228,7 @@ public:
 private:
     std::unique_ptr<oboe::AudioStream> inputStream_;
     std::unique_ptr<oboe::AudioStream> outputStream_;
+    std::unique_ptr<UacStream> uacStream_;
     PluginChain chain_;
     float sampleRate_;
     int32_t inputDeviceId_ = 0;
@@ -204,41 +256,62 @@ private:
     float inputPeakHold_{0.0f};
     float outputPeakHold_{0.0f};
 
-    // Aggregated subprocess (wine VST) load + xruns. Sampled periodically
-    // from the audio callback (every ~1s) so the UI's getCpuLoad / xrun
-    // metrics include VSTs that run out-of-process. Without this, a Helix
-    // Native that's saturating the wine subprocess shows 1% CPU and 0
-    // xruns because the audio thread itself is idle — the wine subprocess
-    // is the bottleneck and it isn't measured here.
+    // Aggregated subprocess (wine VST) load. Sampled periodically from the
+    // audio callback (every ~1s) so the UI's getCpuLoad includes VSTs that
+    // run out-of-process. Without this, a Helix Native that's saturating the
+    // wine subprocess shows 1% CPU because the audio thread itself is idle —
+    // the wine subprocess is the bottleneck and it isn't measured here. Its
+    // xruns come from the chain's underrun count.
     std::atomic<float>   vstCpuLoad_{0.0f};
-    std::atomic<int32_t> vstUnderruns_{0};
+    // Counts at start or the last resetXRunCount(): the stream's and the
+    // chain's counters can't be reset, so they are counted from these
+    std::atomic<int32_t> streamXRunBase_{0};
+    std::atomic<int32_t> vstUnderrunBase_{0};
+    int32_t streamXRuns() const;
     /** Per-plugin last-sampled jiffies counter, keyed by subprocess pid.
      *  Lives in audio-callback context — only touched at periodic-sample
      *  cadence (not every callback). */
     std::unordered_map<int, uint64_t> vstLastJiffies_;
     /** Wall-time when vstLastJiffies_ was last updated (clock_gettime ns). */
     uint64_t vstLastSampleNs_{0};
-    /** Audio-callback counter so we sample subprocesses every N callbacks
-     *  (~1Hz) rather than every block — reading /proc is cheap but not
-     *  free, and the value is for human-facing UI. */
-    uint32_t vstSampleCounter_{0};
+    /** Accumulated frames since last /proc sample (~1 Hz regardless of block size). */
+    uint32_t vstSampleFrames_{0};
+    /** Accumulated frames since last 1 Hz peak/xrun debug log (avoids per-block steady_clock calls). */
+    uint32_t debugLogFrames_{0};
 
     static constexpr float kClippingThreshold = 0.99f;
     static constexpr float kPeakDecay = 0.95f;
 
-    // WAV playback state (read in callback; written from load/seek/play/pause)
-    std::vector<float> wavBuffer_;
-    std::atomic<size_t> wavPositionFrames_{0};
-    std::atomic<bool> wavPlaying_{false};
-    std::atomic<bool> wavBypassChain_{true};  // true = WAV plays raw (backing track), false = through effects
-    size_t wavLengthFrames_{0};
+    // Direct USB output gain (mirrors Android media volume; smoothed in UAC callback)
+    std::atomic<float> usbOutputGain_{1.0f};
+    float usbCurrentGain_{1.0f};
+
+    // Playback session
+    PlaybackSession session_;
+    Metronome metronome_;
+    std::vector<float> directLeft_;      // session tracks mixed after the rack
+    std::vector<float> directRight_;
+    std::vector<float> rackInput_;       // session tracks going through the rack
+    std::vector<float> chainInput_;      // live input plus rackInput_
+    std::atomic<float> liveGainTarget_{1.0f};
+    float liveGain_{1.0f};               // audio thread: ramps to liveGainTarget_
+
+    // Where the take being recorded sits on the session timeline
+    static constexpr int64_t kNoTakeStart = std::numeric_limits<int64_t>::min();
+    std::atomic<bool> takeArmed_{false};       // set when recording starts
+    std::atomic<int64_t> takeStartFrame_{kNoTakeStart};
+    std::atomic<int64_t> recordingPosition_{-1};
+    std::atomic<bool> recordMix_{false};       // recording the output, not the rack's
+    int64_t takeFramesFed_{0};                 // audio thread
+    bool takeAnchored_{false};                 // audio thread
+    bool takeSettling_{false};                 // audio thread: not fed yet, see processAudioBlock
 
     AudioRecorder recorder_;
 
     bool createAudioStreams(float sampleRate);
     void closeStreams();
-    void resampleToEngineRate(const std::vector<float>& src, uint32_t srcRate,
-                              std::vector<float>& dst);
+    void processAudioBlock(const float* liveInputMono, float* outLeft,
+                           float* outRight, int32_t numFrames);
 };
 
 } // namespace guitarrackcraft

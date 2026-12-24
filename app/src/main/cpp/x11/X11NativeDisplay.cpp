@@ -595,6 +595,15 @@ struct X11NativeDisplay::Impl {
     std::atomic<int> lastPointerY{0};     // last injected pointer Y position (for QueryPointer)
     std::atomic<bool> pointerButton1Down{false};  // button 1 state (for QueryPointer)
     std::atomic<bool> pointerButton3Down{false};  // button 3 state (for QueryPointer)
+    /* Per-drag pointer warp tracking (guarded by requestMutex).
+     * Plugins using relative knob-drag call Win32 SetCursorPos -> X11 WarpPointer
+     * to re-center the cursor to a drag anchor after each delta. We translate
+     * subsequent absolute touch coordinates by warpOffsetX_/Y_ until button-up so
+     * finger movement maps 1:1 to relative deltas instead of compounding. */
+    int lastSentRawX_ = 0;
+    int lastSentRawY_ = 0;
+    int warpOffsetX_ = 0;
+    int warpOffsetY_ = 0;
 
     // Extracted modules (replace inline state)
     X11AtomStore atoms_;
@@ -1668,16 +1677,30 @@ struct X11NativeDisplay::Impl {
                  displayNumber_, slot, slotWid, pluginSlotWindows.size(), pending.size());
         }
 
+        auto sendDragMotion = [&](int rawX, int rawY) {
+            int effX = rawX + warpOffsetX_;
+            int effY = rawY + warpOffsetY_;
+            lastSentRawX_ = rawX;
+            lastSentRawY_ = rawY;
+            lastPointerX.store(effX, std::memory_order_relaxed);
+            lastPointerY.store(effY, std::memory_order_relaxed);
+            sendEventToChild(MotionNotify, effX, effY, 0, seq);
+        };
+
         // Process button press/release immediately; buffer drag moves
         for (auto& t : pending) {
-            lastPointerX.store(t.x, std::memory_order_relaxed);
-            lastPointerY.store(t.y, std::memory_order_relaxed);
             if (t.action == 0) {
                 // Flush any pending drag before ButtonPress
                 if (hasPendingDrag) {
-                    sendEventToChild(MotionNotify, pendingDragX, pendingDragY, 0, seq);
+                    sendDragMotion(pendingDragX, pendingDragY);
                     hasPendingDrag = false;
                 }
+                warpOffsetX_ = 0;
+                warpOffsetY_ = 0;
+                lastSentRawX_ = t.x;
+                lastSentRawY_ = t.y;
+                lastPointerX.store(t.x, std::memory_order_relaxed);
+                lastPointerY.store(t.y, std::memory_order_relaxed);
                 // Hit-test and grab the child window. Prefer the
                 // hit-test result — JUCE-style plugins draw and listen
                 // on a deep child window, and routing to the top-level
@@ -1913,14 +1936,22 @@ struct X11NativeDisplay::Impl {
             } else if (t.action == 1) {
                 // Flush any pending drag before ButtonRelease
                 if (hasPendingDrag) {
-                    sendEventToChild(MotionNotify, pendingDragX, pendingDragY, 0, seq);
+                    sendDragMotion(pendingDragX, pendingDragY);
                     hasPendingDrag = false;
                 }
+                int effX = t.x + warpOffsetX_;
+                int effY = t.y + warpOffsetY_;
+                lastSentRawX_ = t.x;
+                lastSentRawY_ = t.y;
+                lastPointerX.store(effX, std::memory_order_relaxed);
+                lastPointerY.store(effY, std::memory_order_relaxed);
                 pointerButton1Down.store(false, std::memory_order_relaxed);
-                LOGI("X11 touch UP route display=%d fb=(%d,%d) grab=0x%x",
-                     displayNumber_, t.x, t.y, grabWindow);
-                sendEventToChild(ButtonRelease, t.x, t.y, 1, seq);
+                LOGI("X11 touch UP route display=%d fb=(%d,%d) eff=(%d,%d) grab=0x%x",
+                     displayNumber_, t.x, t.y, effX, effY, grabWindow);
+                sendEventToChild(ButtonRelease, effX, effY, 1, seq);
                 grabWindow = 0;  // Release grab
+                warpOffsetX_ = 0;
+                warpOffsetY_ = 0;
             } else if (t.action == 3) {
                 /* Right-click tap: atomic ButtonPress(3) + ButtonRelease(3) at
                  * the same point. Triggered from the Android UI by a two-finger
@@ -1930,9 +1961,15 @@ struct X11NativeDisplay::Impl {
                  * click-to-focus dance used for button 1 because right-clicks
                  * shouldn't move keyboard focus. */
                 if (hasPendingDrag) {
-                    sendEventToChild(MotionNotify, pendingDragX, pendingDragY, 0, seq);
+                    sendDragMotion(pendingDragX, pendingDragY);
                     hasPendingDrag = false;
                 }
+                warpOffsetX_ = 0;
+                warpOffsetY_ = 0;
+                lastSentRawX_ = t.x;
+                lastSentRawY_ = t.y;
+                lastPointerX.store(t.x, std::memory_order_relaxed);
+                lastPointerY.store(t.y, std::memory_order_relaxed);
                 HitResult hit = hitTestChildWindow(t.x, t.y);
                 bool fellBack3 = false;
                 if (slotWid && (hit.wid == 0 || hit.wid == kRootWindowId)) {
@@ -1975,8 +2012,9 @@ struct X11NativeDisplay::Impl {
                 if (std::chrono::duration<double>(nowMv - lastDragMoveSent_).count() >= 1.0 / 60.0) {
                     static thread_local int dragDbg = 0;
                     if (++dragDbg <= 20)
-                        LOGI("X11 DRAG move (%d,%d) grab=0x%x -> MotionNotify (60Hz)", t.x, t.y, grabWindow);
-                    sendEventToChild(MotionNotify, t.x, t.y, 0, seq);
+                        LOGI("X11 DRAG move raw=(%d,%d) eff=(%d,%d) grab=0x%x -> MotionNotify (60Hz)",
+                             t.x, t.y, t.x + warpOffsetX_, t.y + warpOffsetY_, grabWindow);
+                    sendDragMotion(t.x, t.y);
                     lastDragMoveSent_ = nowMv;
                     hasPendingDrag = false;
                 }
@@ -1988,7 +2026,7 @@ struct X11NativeDisplay::Impl {
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - lastExposeFlush).count();
             if (elapsed >= FLUSH_INTERVAL_SEC) {
-                sendEventToChild(MotionNotify, pendingDragX, pendingDragY, 0, seq);
+                sendDragMotion(pendingDragX, pendingDragY);
                 hasPendingDrag = false;
                 lastExposeFlush = now;
             }
@@ -4480,6 +4518,94 @@ struct X11NativeDisplay::Impl {
                         sendReply(reply, 32, seq);
                         break;
                     }
+                    case WarpPointer: { /* 41 — void request (no reply).
+                                         * Plugins using relative knob-drag call Win32
+                                         * SetCursorPos -> Wine XWarpPointer to re-center
+                                         * the cursor to the drag anchor after each move.
+                                         * Update lastPointer and per-drag warpOffset so
+                                         * subsequent absolute touch samples produce exact
+                                         * relative deltas instead of runaway jumps. */
+                        if (reqBytes < 24) break;
+                        uint32_t srcWin = read32(buf, 4);
+                        uint32_t dstWin = read32(buf, 8);
+                        int16_t  srcX   = (int16_t)read16(buf, 12);
+                        int16_t  srcY   = (int16_t)read16(buf, 14);
+                        uint16_t srcW   = read16(buf, 16);
+                        uint16_t srcH   = read16(buf, 18);
+                        int16_t  dstX   = (int16_t)read16(buf, 20);
+                        int16_t  dstY   = (int16_t)read16(buf, 22);
+
+                        int curX = lastPointerX.load(std::memory_order_relaxed);
+                        int curY = lastPointerY.load(std::memory_order_relaxed);
+
+                        /* Honor explicit source-rect clip (srcW > 0 || srcH > 0)
+                         * when srcWin is known. When srcW == 0 && srcH == 0
+                         * (whole-window warp — used by Wine's X11DRV_SetCursorPos
+                         * targeting either kRootWindowId or Wine's virtual desktop
+                         * window, which may not be registered on a freshly created
+                         * display after preset reload, and may receive negative
+                         * coordinates during off-edge drags), always allow the warp. */
+                        bool srcOk = true;
+                        if (srcWin != 0 && (srcW != 0 || srcH != 0)) {
+                            bool haveSrc = (srcWin == kRootWindowId);
+                            std::pair<int,int> srcAbs = {0, 0};
+                            std::pair<int,int> srcSz  = {width, height};
+                            if (!haveSrc) {
+                                std::lock_guard<std::mutex> mapLock(windowMapMutex);
+                                if (windowManager_.exists(srcWin)) {
+                                    haveSrc = true;
+                                    srcAbs = getAbsolutePos(srcWin);
+                                    srcSz  = windowManager_.getSize(srcWin);
+                                }
+                            }
+                            if (haveSrc) {
+                                int rx = srcAbs.first + srcX;
+                                int ry = srcAbs.second + srcY;
+                                int rw = (srcW == 0) ? (srcSz.first - srcX) : (int)srcW;
+                                int rh = (srcH == 0) ? (srcSz.second - srcY) : (int)srcH;
+                                if (rw > 0 && rh > 0 &&
+                                    (curX < rx || curY < ry || curX >= rx + rw || curY >= ry + rh)) {
+                                    srcOk = false;
+                                }
+                            }
+                        }
+                        if (!srcOk) break;
+
+                        int targetX = curX;
+                        int targetY = curY;
+                        if (dstWin == 0) {
+                            targetX = curX + dstX;
+                            targetY = curY + dstY;
+                        } else if (dstWin == kRootWindowId) {
+                            targetX = dstX;
+                            targetY = dstY;
+                        } else {
+                            std::pair<int,int> dstAbs = {0, 0};
+                            {
+                                std::lock_guard<std::mutex> mapLock(windowMapMutex);
+                                dstAbs = getAbsolutePos(dstWin);
+                            }
+                            targetX = dstAbs.first + dstX;
+                            targetY = dstAbs.second + dstY;
+                        }
+
+                        lastPointerX.store(targetX, std::memory_order_relaxed);
+                        lastPointerY.store(targetY, std::memory_order_relaxed);
+
+                        if (pointerButton1Down.load(std::memory_order_relaxed)) {
+                            warpOffsetX_ = targetX - lastSentRawX_;
+                            warpOffsetY_ = targetY - lastSentRawY_;
+                        }
+
+                        static thread_local int warpLogCount = 0;
+                        if (++warpLogCount <= 30) {
+                            LOGI("X11 WarpPointer: src=0x%x dst=0x%x (%d,%d) -> target=(%d,%d) btn1=%d offset=(%d,%d)",
+                                 srcWin, dstWin, (int)dstX, (int)dstY, targetX, targetY,
+                                 pointerButton1Down.load(std::memory_order_relaxed) ? 1 : 0,
+                                 warpOffsetX_, warpOffsetY_);
+                        }
+                        break;
+                    }
                     case GetProperty: { /* 20 — minimal property store.
                                           We answer WM_STATE specially because
                                           wine's handle_wm_state_notify does
@@ -6181,6 +6307,7 @@ struct X11NativeDisplay::Impl {
             close(serverFd);
             serverFd = -1;
         }
+        listening_ = false;  // port released; ~X11NativeDisplay waits on this
     }
 
     void pluginUILoop() {

@@ -30,7 +30,12 @@ data class AudioStreamInfo(
     val outputLowLatency: Boolean = false,
     val outputMMap: Boolean = false,
     val outputCallback: Boolean = false,
-    val framesPerBurst: Int = 0
+    val framesPerBurst: Int = 0,
+    val isUsbUac: Boolean = false,
+    val uacVersion: Int = 0,
+    val usbBitDepth: Int = 0,
+    val usbCaptureChannels: Int = 0,
+    val usbPlaybackChannels: Int = 0
 )
 
 /**
@@ -120,6 +125,27 @@ class NativeEngine private constructor() {
     external fun nativeStartEngine(sampleRate: Float = 48000f, inputDeviceId: Int = 0, outputDeviceId: Int = 0, bufferFrames: Int = 0): Boolean
 
     /**
+     * Start the audio engine in Direct USB Audio (UAC 1.0/2.0) mode.
+     * Caller owns usbFd and must keep it open until nativeStopEngine() returns.
+     */
+    external fun nativeStartUsbEngine(usbFd: Int, rawDescriptors: ByteArray, sampleRate: Float = 48000f, bufferFrames: Int = 0, inputChannel: Int = 0): Boolean
+
+    /**
+     * True if a Direct USB UAC stream is active and its RT thread is still running.
+     */
+    external fun nativeIsUsbStreamAlive(): Boolean
+
+    /**
+     * Set Direct USB Audio output gain (0.0–1.0) to mirror Android media volume.
+     */
+    external fun nativeSetUsbOutputGain(gain: Float)
+
+    external fun nativeSetMetronome(bpm: Int, beats: Int, accents: Int, volume: Int, waiting: Boolean)
+    external fun nativeIsMetronomeWaiting(): Boolean
+    external fun nativeIsMetronomeFollowingTransport(): Boolean
+    external fun nativeGetMetronomeBeat(): Int
+
+    /**
      * Stop the audio engine.
      */
     external fun nativeStopEngine()
@@ -166,9 +192,14 @@ class NativeEngine private constructor() {
     external fun nativeGetCpuLoad(): Float
 
     /**
-     * Get cumulative audio xrun (underrun/overrun) count.
+     * Get audio xrun (underrun/overrun) count since start or the last reset.
      */
     external fun nativeGetXRunCount(): Int
+
+    /**
+     * Count xruns from zero again.
+     */
+    external fun nativeResetXRunCount()
 
     /**
      * True if input has clipped.
@@ -220,6 +251,12 @@ class NativeEngine private constructor() {
      * @param filePath Absolute file path on device
      */
     external fun nativeSetPluginFilePath(pluginIndex: Int, propertyUri: String, filePath: String)
+
+    /**
+     * Query the currently loaded or pending file path for a plugin property URI.
+     * @return Absolute file path (or "default"), or null if none loaded.
+     */
+    external fun nativeGetPluginFilePath(pluginIndex: Int, propertyUri: String): String?
 
     /**
      * Set a parameter value for a plugin in the rack.
@@ -325,6 +362,7 @@ class NativeEngine private constructor() {
 
     /** Tear down the X11 UI for the given rack index. */
     external fun nativeDestroyPluginUI(pluginIndex: Int)
+    external fun nativeDestroyPluginUIForDisplay(displayNumber: Int)
 
     /** Pump idle on every active X11 UI (event processing).  Returns true if any UI reported work (dirty). */
     external fun nativeIdlePluginUIs(): Boolean
@@ -381,9 +419,21 @@ class NativeEngine private constructor() {
      * X11 SONAME libs (libX11.so.6 etc.) are loaded from nativeLibDir at runtime.
      * This directory is used as a writable scratch dir for plugin UI .so copies.
      */
+    @Volatile
+    private var x11ScratchCleaned = false
+
     fun ensureX11LibsDir(context: Context): File {
         val dir = File(context.filesDir, "x11_libs/arm64-v8a")
         dir.mkdirs()
+        if (!x11ScratchCleaned) {
+            synchronized(this) {
+                if (!x11ScratchCleaned) {
+                    dir.listFiles { f -> f.isFile && f.name.startsWith("plugin_ui_") }
+                        ?.forEach { it.delete() }
+                    x11ScratchCleaned = true
+                }
+            }
+        }
         nativeSetX11LibsDir(dir.absolutePath)
         return dir
     }
@@ -392,37 +442,60 @@ class NativeEngine private constructor() {
         nativeCreatePluginUI(pluginIndex, displayNumber, parentWindowId)
 
     fun destroyPluginUI(pluginIndex: Int) = nativeDestroyPluginUI(pluginIndex)
+    fun destroyPluginUIForDisplay(displayNumber: Int) = nativeDestroyPluginUIForDisplay(displayNumber)
 
     fun idlePluginUIs(): Boolean = nativeIdlePluginUIs()
 
     // --- Real-time recording ---
 
-    external fun nativeStartRecording(rawPath: String, processedPath: String): Boolean
+    external fun nativeStartRecording(rawPath: String, processedPath: String, awaitPlayback: Boolean): Boolean
     external fun nativeStopRecording()
     external fun nativeIsRecording(): Boolean
     external fun nativeGetRecordingDurationSec(): Double
 
-    // --- WAV real-time playback ---
+    // --- Playback session ---
 
-    external fun nativeLoadWav(path: String): Boolean
-    external fun nativeUnloadWav()
-    external fun nativeWavPlay()
-    external fun nativeWavPause()
-    external fun nativeWavSeek(positionSec: Double)
-    external fun nativeGetWavDurationSec(): Double
-    external fun nativeGetWavPositionSec(): Double
-    external fun nativeIsWavPlaying(): Boolean
-    external fun nativeIsWavLoaded(): Boolean
+    external fun nativeSessionLoadTrack(
+        slot: Int, sourcePath: String, recordedPath: String?,
+        tone: Int, gain: Float, pan: Float, offsetSec: Double
+    ): Float
+    external fun nativeSessionRemoveTrack(slot: Int)
+    external fun nativeSessionSetTone(slot: Int, tone: Int)
+    external fun nativeSessionSetGain(slot: Int, gain: Float)
+    external fun nativeSessionSetPan(slot: Int, pan: Float)
+    external fun nativeSessionSetOffset(slot: Int, offsetSec: Double)
+    external fun nativeSessionTrackDurationSec(slot: Int, recorded: Boolean): Double
+    external fun nativeSessionTrackPeaks(slot: Int, recorded: Boolean, buckets: Int): FloatArray
+    external fun nativeSessionRenderMix(startFrame: Long, out: FloatArray, numFrames: Int)
+    external fun nativeStartMixRecording(rawPath: String, mixPath: String): Boolean
+    external fun nativeSessionPlay()
+    external fun nativeSessionPause()
+    external fun nativeSessionSeek(positionSec: Double)
+    external fun nativeSessionSetLoop(enabled: Boolean, startSec: Double, endSec: Double)
+    external fun nativeSessionIsPlaying(): Boolean
+    external fun nativeSessionPositionSec(): Double
+    external fun nativeSessionLengthSec(): Double
+    external fun nativeSessionSampleRate(): Float
+    external fun nativeSetLiveMuted(muted: Boolean)
+    external fun nativeGetTakeStartSec(): Double
+    external fun nativeGetRecordingPositionSec(): Double
+    external fun nativeGetRoundTripLatencyMs(): Double
     external fun nativeSetChainBypass(bypass: Boolean)
-    external fun nativeSetWavBypassChain(bypass: Boolean)
 
     // Kotlin-friendly wrapper methods
     fun setChainBypass(bypass: Boolean) = nativeSetChainBypass(bypass)
-    fun setWavBypassChain(bypass: Boolean) = nativeSetWavBypassChain(bypass)
 
     fun startEngine(sampleRate: Float = 48000f, inputDeviceId: Int = 0, outputDeviceId: Int = 0, bufferFrames: Int = 0): Boolean {
         return nativeStartEngine(sampleRate, inputDeviceId, outputDeviceId, bufferFrames)
     }
+
+    fun startUsbEngine(usbFd: Int, rawDescriptors: ByteArray, sampleRate: Float = 48000f, bufferFrames: Int = 0, inputChannel: Int = 0): Boolean {
+        return nativeStartUsbEngine(usbFd, rawDescriptors, sampleRate, bufferFrames, inputChannel)
+    }
+
+    fun isUsbStreamAlive(): Boolean = nativeIsUsbStreamAlive()
+
+    fun setUsbOutputGain(gain: Float) = nativeSetUsbOutputGain(gain)
 
     fun stopEngine() {
         nativeStopEngine()
@@ -437,14 +510,19 @@ class NativeEngine private constructor() {
     fun getStreamInfo(): AudioStreamInfo {
         val arr = nativeGetStreamInfo()
         return AudioStreamInfo(
-            isAAudio = arr[0] != 0,
-            inputExclusive = arr[1] != 0,
-            outputExclusive = arr[2] != 0,
-            inputLowLatency = arr[3] != 0,
-            outputLowLatency = arr[4] != 0,
-            outputMMap = arr[5] != 0,
-            outputCallback = arr[6] != 0,
-            framesPerBurst = arr[7]
+            isAAudio = arr.getOrElse(0) { 0 } != 0,
+            inputExclusive = arr.getOrElse(1) { 0 } != 0,
+            outputExclusive = arr.getOrElse(2) { 0 } != 0,
+            inputLowLatency = arr.getOrElse(3) { 0 } != 0,
+            outputLowLatency = arr.getOrElse(4) { 0 } != 0,
+            outputMMap = arr.getOrElse(5) { 0 } != 0,
+            outputCallback = arr.getOrElse(6) { 0 } != 0,
+            framesPerBurst = arr.getOrElse(7) { 0 },
+            isUsbUac = arr.getOrElse(8) { 0 } != 0,
+            uacVersion = arr.getOrElse(9) { 0 },
+            usbBitDepth = arr.getOrElse(10) { 0 },
+            usbCaptureChannels = arr.getOrElse(11) { 0 },
+            usbPlaybackChannels = arr.getOrElse(12) { 0 }
         )
     }
 
@@ -456,6 +534,7 @@ class NativeEngine private constructor() {
     fun getOutputLevel(): Float = nativeGetOutputLevel()
     fun getCpuLoad(): Float = nativeGetCpuLoad()
     fun getXRunCount(): Int = nativeGetXRunCount()
+    fun resetXRunCount() = nativeResetXRunCount()
     fun isInputClipping(): Boolean = nativeIsInputClipping()
     fun isOutputClipping(): Boolean = nativeIsOutputClipping()
     fun resetClipping() = nativeResetClipping()
@@ -478,6 +557,10 @@ class NativeEngine private constructor() {
 
     fun setPluginFilePath(pluginIndex: Int, propertyUri: String, filePath: String) {
         nativeSetPluginFilePath(pluginIndex, propertyUri, filePath)
+    }
+
+    fun getPluginFilePath(pluginIndex: Int, propertyUri: String): String? {
+        return nativeGetPluginFilePath(pluginIndex, propertyUri)
     }
 
     fun setParameter(pluginIndex: Int, portIndex: Int, value: Float) {
@@ -510,22 +593,11 @@ class NativeEngine private constructor() {
     }
 
     // Recording wrappers
-    fun startRecording(rawPath: String, processedPath: String): Boolean = nativeStartRecording(rawPath, processedPath)
+    fun startRecording(rawPath: String, processedPath: String, awaitPlayback: Boolean = false): Boolean =
+        nativeStartRecording(rawPath, processedPath, awaitPlayback)
     fun stopRecording() = nativeStopRecording()
     fun isRecording(): Boolean = nativeIsRecording()
     fun getRecordingDurationSec(): Double = nativeGetRecordingDurationSec()
-
-    // WAV playback wrappers
-    fun loadWav(file: File): Boolean = nativeLoadWav(file.absolutePath)
-    fun loadWav(path: String): Boolean = nativeLoadWav(path)
-    fun unloadWav() = nativeUnloadWav()
-    fun wavPlay() = nativeWavPlay()
-    fun wavPause() = nativeWavPause()
-    fun wavSeek(positionSec: Double) = nativeWavSeek(positionSec)
-    fun getWavDurationSec(): Double = nativeGetWavDurationSec()
-    fun getWavPositionSec(): Double = nativeGetWavPositionSec()
-    fun isWavPlaying(): Boolean = nativeIsWavPlaying()
-    fun isWavLoaded(): Boolean = nativeIsWavLoaded()
 
     // State save/restore wrappers
     fun saveChainState(): String? = nativeSaveChainState()

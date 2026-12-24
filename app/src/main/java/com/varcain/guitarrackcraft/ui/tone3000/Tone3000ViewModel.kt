@@ -20,13 +20,19 @@
 package com.varcain.guitarrackcraft.ui.tone3000
 
 import android.app.Application
+import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.varcain.guitarrackcraft.engine.NativeEngine
 import com.varcain.guitarrackcraft.engine.RackManager
 import com.varcain.guitarrackcraft.engine.X11Bridge
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -43,16 +49,10 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
     val toastMessage = _toastMessage.asSharedFlow()
 
     private val _tones = MutableStateFlow<List<Tone>>(emptyList())
-    // Note: API doesn't support platform filter, so we filter locally
-    private val _selectedPlatform = MutableStateFlow<Platform?>(null)
-    val selectedPlatform: StateFlow<Platform?> = _selectedPlatform
+    val tones: StateFlow<List<Tone>> = _tones
 
-    val tones: StateFlow<List<Tone>> = combine(_tones, _selectedPlatform) { tones, platform ->
-        if (platform == null) tones
-        else tones.filter { tone ->
-            tone.formatValue()?.lowercase() == platform.value.lowercase()
-        }
-    }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+    private val _tab = MutableStateFlow(ToneTab.SEARCH)
+    val tab: StateFlow<ToneTab> = _tab
 
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading
@@ -66,24 +66,44 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
     private val _isAuthenticated = MutableStateFlow(tokenManager.hasTokens())
     val isAuthenticated: StateFlow<Boolean> = _isAuthenticated
 
-    // Filters
+    // Search filters, all applied by /tones/search
+    private val _selectedPlatform = MutableStateFlow<Platform?>(null)
+    val selectedPlatform: StateFlow<Platform?> = _selectedPlatform
+
+    /** Set when the plugin slot TONE3000 was opened from takes only one format. */
+    private val _formatLocked = MutableStateFlow(false)
+    val formatLocked: StateFlow<Boolean> = _formatLocked
+
     private val _selectedGear = MutableStateFlow<String?>(null)
     val selectedGear: StateFlow<String?> = _selectedGear
 
     private val _selectedTags = MutableStateFlow<Set<String>>(emptySet())
     val selectedTags: StateFlow<Set<String>> = _selectedTags
 
+    /** Most used TONE3000 tags, fetched when the filters are first opened. */
+    private val _popularTags = MutableStateFlow<List<String>>(emptyList())
+    val popularTags: StateFlow<List<String>> = _popularTags
+
     private val _selectedSizes = MutableStateFlow<Set<String>>(emptySet())
     val selectedSizes: StateFlow<Set<String>> = _selectedSizes
 
-    private val _selectedArchitecture = MutableStateFlow<Architecture?>(null)
-    val selectedArchitecture: StateFlow<Architecture?> = _selectedArchitecture
+    /** The API has no "any": omitting architecture means A2, so A2 is the default. */
+    private val _selectedArchitecture = MutableStateFlow(Architecture.A2)
+    val selectedArchitecture: StateFlow<Architecture> = _selectedArchitecture
 
-    private val _isCalibrated = MutableStateFlow<Boolean?>(null)
-    val isCalibrated: StateFlow<Boolean?> = _isCalibrated
+    private val _calibratedOnly = MutableStateFlow(false)
+    val calibratedOnly: StateFlow<Boolean> = _calibratedOnly
 
-    private val _selectedSort = MutableStateFlow(TonesSort.BEST_MATCH)
-    val selectedSort: StateFlow<TonesSort> = _selectedSort
+    private val _verifiedOnly = MutableStateFlow(false)
+    val verifiedOnly: StateFlow<Boolean> = _verifiedOnly
+
+    /** null: the API's default, trending, or best match for a text query. */
+    private val _selectedSort = MutableStateFlow<TonesSort?>(null)
+    val selectedSort: StateFlow<TonesSort?> = _selectedSort
+
+    /** A tone picked on TONE3000 (Select flow), for the screen to open. */
+    private val _openTone = MutableSharedFlow<Tone>(extraBufferCapacity = 1)
+    val openTone = _openTone.asSharedFlow()
 
     // Model selection dialog
     private val _modelsForTone = MutableStateFlow<Pair<Tone, List<Model>>?>(null)
@@ -96,9 +116,13 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
     // Source slot (URI fragment) for multi-slot plugins like NeuralRack
     private var _sourceSlot: String? = null
 
-    // Downloaded model IDs for reactive UI updates
-    private val _downloadedModelIds = MutableStateFlow<Set<String>>(emptySet())
-    val downloadedModelIds: StateFlow<Set<String>> = _downloadedModelIds
+    /** Files on the device of the tone in the model sheet. */
+    private val _localFiles = MutableStateFlow(LocalToneFiles())
+    val localFiles: StateFlow<LocalToneFiles> = _localFiles
+
+    /** Per-model download/save/load progress keyed by model.id. */
+    private val _modelDownloadProgress = MutableStateFlow<Map<String, ModelDownloadProgress>>(emptyMap())
+    val modelDownloadProgress: StateFlow<Map<String, ModelDownloadProgress>> = _modelDownloadProgress
 
     fun setSourcePlugin(index: Int, slot: String?) {
         _sourcePluginIndex = index
@@ -108,20 +132,32 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
     private var currentPage = 1
     private var totalPages = 1
     private var currentQuery = ""
+    private var searchJob: Job? = null
+    private var pageJob: Job? = null
+    private var filtersInitialized = false
 
-    fun initFilters(initialTag: String?, initialGear: String?, initialPlatform: String? = null) {
+    /**
+     * Apply the filters the screen was opened with, once: the screen comes
+     * back into composition when the user returns from a tone's details, and
+     * must keep their filters and results then.
+     */
+    fun initFilters(initialTag: String?, initialGear: String?, initialPlatform: String?, lockFormat: Boolean) {
+        if (filtersInitialized) {
+            // Back from a tone's page, which may have (un)favorited it
+            if (_tab.value != ToneTab.SEARCH) searchTones()
+            return
+        }
+        filtersInitialized = true
         _selectedGear.value = when (initialGear) {
-            "ir" -> null
+            "ir" -> null  // ir is not a gear any more, it is format=ir
             "full-rig" -> "amp-cab"
             else -> initialGear
         }
         _selectedPlatform.value = initialPlatform?.let { platformValue ->
-            Platform.values().find { it.value.lowercase() == platformValue.lowercase() }
-        } ?: if (initialGear == "ir") {
-            Platform.IR
-        } else {
-            null
-        }
+            Platform.values().find { it.value.equals(platformValue, ignoreCase = true) }
+        } ?: if (initialGear == "ir") Platform.IR else null
+        // A plugin slot only loads its own format, so don't offer others.
+        _formatLocked.value = lockFormat && _selectedPlatform.value != null
         _selectedTags.value = initialTag?.split(",")?.toSet() ?: emptySet()
         searchTones()
     }
@@ -132,79 +168,104 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
             fetchUser()
         }
 
-        // Listen for auth callback
+        // Listen for the sign-in redirect
         viewModelScope.launch {
-            Tone3000CallbackHandler.apiKeyFlow.collectLatest { apiKey ->
-                exchangeApiKey(apiKey)
-            }
-        }
-
-        // Listen for selection callback
-        viewModelScope.launch {
-            Tone3000CallbackHandler.toneUrlFlow.collectLatest { toneUrl ->
-                downloadTone(toneUrl)
+            Tone3000CallbackHandler.authFlow.collectLatest { redirect ->
+                completeLogin(redirect)
             }
         }
     }
 
     private fun handleApiError(e: Exception, prefix: String) {
-        val msg = when (e) {
-            is ApiException -> "$prefix: ${e.code} ${e.errorBody ?: "No details"}"
-            is IOException -> "$prefix: Network error - ${e.message}"
-            else -> "$prefix: ${e.message}"
+        // A failed refresh clears the tokens: the session is over, so show
+        // the sign-in prompt instead of an error.
+        if (e is ApiException && e.code == 401 && !tokenManager.hasTokens()) {
+            _isAuthenticated.value = false
+            _user.value = null
+            _tones.value = emptyList()
         }
+        val msg = "$prefix: ${e.tone3000Message()}"
         _error.value = msg
-        _toastMessage.tryEmit(msg)
+        // An empty list shows the error in place; otherwise tell the user.
+        if (_tones.value.isNotEmpty()) _toastMessage.tryEmit(msg)
+    }
+
+    fun selectTab(tab: ToneTab) {
+        if (_tab.value == tab) return
+        _tab.value = tab
+        _tones.value = emptyList()
+        searchTones()
     }
 
     fun setGearFilter(gear: String?) {
         _selectedGear.value = if (gear == "full-rig") "amp-cab" else gear
-        searchTones(currentQuery)
+        searchTones()
     }
 
     fun setPlatformFilter(platform: Platform?) {
+        if (_formatLocked.value) return
         _selectedPlatform.value = platform
-        searchTones(currentQuery)
+        searchTones()
     }
 
     fun toggleTag(tag: String) {
-        val current = _selectedTags.value.toMutableSet()
-        if (current.contains(tag)) current.remove(tag) else current.add(tag)
-        _selectedTags.value = current
-        searchTones(currentQuery)
+        _selectedTags.value = _selectedTags.value.let { if (tag in it) it - tag else it + tag }
+        searchTones()
     }
 
     fun toggleSize(size: String) {
-        val current = _selectedSizes.value.toMutableSet()
-        if (current.contains(size)) current.remove(size) else current.add(size)
-        _selectedSizes.value = current
-        searchTones(currentQuery)
+        _selectedSizes.value = _selectedSizes.value.let { if (size in it) it - size else it + size }
+        searchTones()
     }
 
-    fun setArchitectureFilter(architecture: Architecture?) {
+    fun setArchitectureFilter(architecture: Architecture) {
         _selectedArchitecture.value = architecture
-        searchTones(currentQuery)
+        searchTones()
     }
 
-    fun setCalibrated(calibrated: Boolean?) {
-        _isCalibrated.value = calibrated
-        searchTones(currentQuery)
+    fun setCalibratedOnly(only: Boolean) {
+        _calibratedOnly.value = only
+        searchTones()
     }
 
-    fun setSort(sort: TonesSort) {
+    fun setVerifiedOnly(only: Boolean) {
+        _verifiedOnly.value = only
+        searchTones()
+    }
+
+    fun setSort(sort: TonesSort?) {
         _selectedSort.value = sort
-        searchTones(currentQuery)
+        searchTones()
     }
+
+    /** The sort the results are in: the chosen one, or the API's default. */
+    fun effectiveSort(): TonesSort =
+        _selectedSort.value ?: if (currentQuery.isBlank()) TonesSort.TRENDING else TonesSort.BEST_MATCH
 
     fun clearFilters() {
         _selectedGear.value = null
-        _selectedPlatform.value = null
+        if (!_formatLocked.value) _selectedPlatform.value = null
         _selectedTags.value = emptySet()
         _selectedSizes.value = emptySet()
-        _selectedArchitecture.value = null
-        _isCalibrated.value = null
-        _selectedSort.value = TonesSort.BEST_MATCH
-        searchTones(currentQuery)
+        _selectedArchitecture.value = Architecture.A2
+        _calibratedOnly.value = false
+        _verifiedOnly.value = false
+        searchTones()
+    }
+
+    fun loadPopularTags() {
+        if (_popularTags.value.isNotEmpty() || !tokenManager.hasTokens()) return
+        viewModelScope.launch {
+            try {
+                // Tags like "nam" or "ir" only repeat the format filter.
+                val formats = Platform.values().map { it.value }
+                _popularTags.value = withContext(Dispatchers.IO) { api.getPopularTags() }
+                    .map { it.name }
+                    .filter { it.lowercase() !in formats }
+            } catch (e: Exception) {
+                Log.w("Tone3000ViewModel", "Couldn't load tags: ${e.message}")
+            }
+        }
     }
 
     fun requestModelList(tone: Tone) {
@@ -214,11 +275,13 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
                 val architecture = _selectedArchitecture.value
                 val pageSize = tone.modelCountFor(architecture).coerceIn(10, 100)
                 val models = withContext(Dispatchers.IO) {
-                    api.getModels(tone.id, pageSize, architecture?.value)
+                    api.getModels(tone.id, pageSize, architecture.value)
                 }
                 if (models.isNullOrEmpty()) {
                     _toastMessage.emit("No models found for this tone")
                 } else {
+                    val filesDir = getApplication<Application>().filesDir
+                    _localFiles.value = withContext(Dispatchers.IO) { ToneFileUtils.scanTone(filesDir, tone, models) }
                     _modelsForTone.value = tone to models
                 }
             } catch (e: Exception) {
@@ -233,141 +296,110 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
         _modelsForTone.value = null
     }
 
+    fun deleteModel(tone: Tone, model: Model) {
+        _modelDownloadProgress.update { it - model.id }
+        deleteLocalFile(tone, ToneFileUtils.classifyModel(tone, model).fileName)
+    }
+
+    /** Delete one of [tone]'s files from the device. */
+    fun deleteLocalFile(tone: Tone, fileName: String) {
+        viewModelScope.launch {
+            val filesDir = getApplication<Application>().filesDir
+            val onDevice = withContext(Dispatchers.IO) {
+                ToneFileUtils.deleteLocalFile(filesDir, tone, fileName)
+                _modelsForTone.value?.takeIf { it.first.id == tone.id }?.let { (_, models) ->
+                    _localFiles.value = ToneFileUtils.scanTone(filesDir, tone, models)
+                }
+                ToneFileUtils.isToneOnDevice(filesDir, tone)
+            }
+            if (!onDevice && _tab.value == ToneTab.DOWNLOADED) {
+                _tones.value = _tones.value.filter { it.id != tone.id }
+            }
+        }
+    }
+
+    private fun setModelProgress(modelId: String, state: ModelDownloadProgress) {
+        _modelDownloadProgress.update { it + (modelId to state) }
+    }
+
+    private fun scheduleClearModelProgress(modelId: String, expected: ModelDownloadProgress, delayMs: Long) {
+        viewModelScope.launch {
+            delay(delayMs)
+            _modelDownloadProgress.update { map ->
+                if (map[modelId] == expected) map - modelId else map
+            }
+        }
+    }
+
     fun downloadTone(tone: Tone, model: Model) {
-        dismissModelDialog()
+        if (_modelDownloadProgress.value[model.id]?.isInProgress == true) return
         viewModelScope.launch {
-            _isLoading.value = true
             try {
-                processDownload(tone, listOf(model), model)
+                processDownload(tone, model)
             } catch (e: Exception) {
-                handleApiError(e, "Download failed")
-            } finally {
-                _isLoading.value = false
+                val failed = ModelDownloadProgress.failed("Download failed: ${e.tone3000Message()}")
+                setModelProgress(model.id, failed)
+                scheduleClearModelProgress(model.id, failed, 4000L)
             }
         }
     }
 
-    fun downloadTone(toneUrl: String) {
-        viewModelScope.launch {
-            _isLoading.value = true
-            try {
-                val architecture = _selectedArchitecture.value
-                val tone = withContext(Dispatchers.IO) {
-                    api.getToneFromUrl(toneUrl, architecture?.value)
-                }
-                if (tone == null) {
-                    _error.value = "Failed to fetch tone data"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                val models = tone.models ?: withContext(Dispatchers.IO) { 
-                    val pageSize = tone.modelCountFor(architecture).coerceIn(10, 100)
-                    api.getModels(tone.id, pageSize, architecture?.value)
-                }
-                if (models.isNullOrEmpty()) {
-                    _error.value = "No compatible models found for this tone"
-                    _isLoading.value = false
-                    return@launch
-                }
-
-                processDownload(tone, models, useAutoFind = true)
-            } catch (e: Exception) {
-                handleApiError(e, "Download failed")
-            } finally {
-                _isLoading.value = false
-            }
-        }
-    }
-
-    private suspend fun processDownload(tone: Tone, models: List<Model>, preferredModel: Model? = null, useAutoFind: Boolean = false) {
-        // Find best model (NAM preferred, then AIDA-X) if not specified
-        val selectedArchitecture = _selectedArchitecture.value
-        val candidateModels = if (selectedArchitecture == null) {
-            models
-        } else {
-            models.filter { it.architecture_version == selectedArchitecture.value }
-                .ifEmpty { models }
-        }
-        val model = preferredModel ?: candidateModels.find {
-            it.formatValue(tone)?.lowercase() == "nam" || it.name.lowercase().contains("nam")
-        } ?: candidateModels.firstOrNull()
-
-        if (model == null) {
-            _error.value = "No compatible models found for this tone"
-            return
-        }
-
+    private suspend fun processDownload(tone: Tone, model: Model) {
         val fileInfo = ToneFileUtils.classifyModel(tone, model)
         val filesDir = getApplication<Application>().filesDir
         val destFile = fileInfo.resolveFile(filesDir)
         destFile.parentFile?.mkdirs()
 
-        _downloadStatus.emit("Downloading ${tone.title}...")
+        val willLoad = _sourcePluginIndex >= 0 && RackManager.getRackPluginInfo(_sourcePluginIndex) != null
+        val downloadWeight = if (willLoad) 0.75f else 0.85f
+
+        setModelProgress(model.id, ModelDownloadProgress.connecting())
+
+        var lastEmitNs = 0L
         val success = withContext(Dispatchers.IO) {
-            api.downloadFile(model.model_url, destFile)
+            api.downloadFile(model.model_url, destFile) { bytesRead, totalBytes ->
+                val now = System.nanoTime()
+                val isEdge = bytesRead == 0L || (totalBytes > 0L && bytesRead >= totalBytes)
+                if (isEdge || now - lastEmitNs >= 33_000_000L) {
+                    lastEmitNs = now
+                    setModelProgress(
+                        model.id,
+                        ModelDownloadProgress.downloading(bytesRead, totalBytes, downloadWeight)
+                    )
+                }
+            }
         }
 
         if (success) {
-            _downloadStatus.emit("Tone downloaded: ${destFile.name}")
-            _downloadedModelIds.value = _downloadedModelIds.value + model.id
+            setModelProgress(model.id, ModelDownloadProgress.saving(if (willLoad) 0.85f else 0.95f))
 
             // If it's AIDA-X, also copy to neural_models so NAM can see it
             if (fileInfo.isAidaX) {
-                val neuralDir = File(filesDir, "neural_models")
-                neuralDir.mkdirs()
-                val targetToneDir = File(neuralDir, fileInfo.toneDirName)
-                targetToneDir.mkdirs()
-                destFile.copyTo(File(targetToneDir, destFile.name), overwrite = true)
-            }
-
-            // Determine which plugin to load into
-            if (_sourcePluginIndex >= 0 || useAutoFind) {
-                val targetPluginIndex = if (_sourcePluginIndex >= 0) {
-                    // Validate source plugin still exists and is compatible
-                    val pluginInfo = RackManager.getRackPluginInfo(_sourcePluginIndex)
-                    if (pluginInfo != null) _sourcePluginIndex else -1
-                } else {
-                    // Auto-find behavior (deep-link downloads)
-                    findOrAddCompatiblePlugin(fileInfo)
-                }
-
-                if (targetPluginIndex >= 0) {
-                    val slot = if (_sourcePluginIndex >= 0) _sourceSlot else null
-                    loadFileIntoPlugin(targetPluginIndex, fileInfo, destFile, slot)
-                    _downloadStatus.emit("Tone ${tone.title} loaded into rack")
+                withContext(Dispatchers.IO) {
+                    val neuralDir = File(filesDir, "neural_models")
+                    neuralDir.mkdirs()
+                    val targetToneDir = File(neuralDir, fileInfo.toneDirName)
+                    targetToneDir.mkdirs()
+                    destFile.copyTo(File(targetToneDir, destFile.name), overwrite = true)
                 }
             }
-            // When _sourcePluginIndex == -1 and !useAutoFind: download only, no auto-load
+            _localFiles.value = _localFiles.value.let { it.copy(modelIds = it.modelIds + model.id) }
+
+            // Load into the plugin the browser was opened from, if it's still there
+            val done = if (_sourcePluginIndex >= 0 && RackManager.getRackPluginInfo(_sourcePluginIndex) != null) {
+                setModelProgress(model.id, ModelDownloadProgress.loading(0.95f))
+                loadFileIntoPlugin(_sourcePluginIndex, fileInfo, destFile, _sourceSlot)
+                ModelDownloadProgress.completed("Loaded into rack")
+            } else {
+                ModelDownloadProgress.completed("Downloaded")
+            }
+            setModelProgress(model.id, done)
+            scheduleClearModelProgress(model.id, done, 2200L)
         } else {
-            _error.value = "Failed to download model file"
+            val failed = ModelDownloadProgress.failed("Download failed")
+            setModelProgress(model.id, failed)
+            scheduleClearModelProgress(model.id, failed, 4000L)
         }
-    }
-
-    private fun findOrAddCompatiblePlugin(fileInfo: ModelFileInfo): Int {
-        val rackPlugins = RackManager.getRackPlugins()
-        var targetPluginIndex = rackPlugins.indexOfFirst {
-            when {
-                fileInfo.isIr -> it.id.contains("ImpulseLoader") || it.id.contains("neuralrack", ignoreCase = true) || it.id.contains("aidadsp")
-                fileInfo.isNam || fileInfo.isAidaX -> it.id.contains("neural-amp-modeler") || it.id.contains("neuralrack", ignoreCase = true)
-                else -> it.id.contains("aidadsp") || it.id.contains("rt-neural-generic")
-            }
-        }
-
-        if (targetPluginIndex == -1) {
-            val available = RackManager.getAvailablePlugins()
-            val pluginIdToAdd = when {
-                fileInfo.isIr -> available.find { it.id.contains("ImpulseLoader") }?.id
-                fileInfo.isNam -> available.find { it.id.contains("neural-amp-modeler") }?.id
-                fileInfo.isAidaX -> available.find { it.id.contains("aidadsp") || it.id.contains("rt-neural-generic") }?.id
-                else -> available.find { it.id.contains("aidadsp") || it.id.contains("rt-neural-generic") }?.id
-            }
-
-            if (pluginIdToAdd != null) {
-                targetPluginIndex = RackManager.addPlugin(pluginIdToAdd)
-            }
-        }
-        return targetPluginIndex
     }
 
     private fun loadFileIntoPlugin(pluginIndex: Int, fileInfo: ModelFileInfo, file: File, slot: String? = null) {
@@ -384,29 +416,36 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun loadModelToPlugin(tone: Tone, model: Model) {
+        if (_modelDownloadProgress.value[model.id]?.isInProgress == true) return
         viewModelScope.launch {
             val fileInfo = ToneFileUtils.classifyModel(tone, model)
             val filesDir = getApplication<Application>().filesDir
             val destFile = fileInfo.resolveFile(filesDir)
 
             if (!destFile.exists()) {
-                _toastMessage.tryEmit("Model file not found on disk")
+                val failed = ModelDownloadProgress.failed("Model file not found on disk")
+                setModelProgress(model.id, failed)
+                scheduleClearModelProgress(model.id, failed, 3000L)
                 return@launch
             }
 
             if (_sourcePluginIndex < 0) {
-                _toastMessage.tryEmit("Already downloaded")
                 return@launch
             }
 
             val pluginInfo = RackManager.getRackPluginInfo(_sourcePluginIndex)
             if (pluginInfo == null) {
-                _toastMessage.tryEmit("Source plugin was removed")
+                val failed = ModelDownloadProgress.failed("Source plugin was removed")
+                setModelProgress(model.id, failed)
+                scheduleClearModelProgress(model.id, failed, 3000L)
                 return@launch
             }
 
+            setModelProgress(model.id, ModelDownloadProgress.loading(0.6f))
             loadFileIntoPlugin(_sourcePluginIndex, fileInfo, destFile, _sourceSlot)
-            _downloadStatus.tryEmit("Model loaded into rack")
+            val done = ModelDownloadProgress.completed("Loaded into rack")
+            setModelProgress(model.id, done)
+            scheduleClearModelProgress(model.id, done, 2200L)
         }
     }
 
@@ -416,174 +455,174 @@ class Tone3000ViewModel(application: Application) : AndroidViewModel(application
                 val userResult = withContext(Dispatchers.IO) { api.getUser() }
                 _user.value = userResult
             } catch (e: Exception) {
-                // If fetching user fails, maybe tokens are invalid
-                if (e is ApiException && e.code == 401) {
-                    logout()
-                }
-                handleApiError(e, "Fetch user failed")
+                handleApiError(e, "Couldn't load your TONE3000 account")
             }
         }
     }
 
-    private fun exchangeApiKey(apiKey: String) {
+    private fun completeLogin(redirect: Uri) {
+        // The state ties the redirect to the sign-in this app started (CSRF).
+        val verifier = tokenManager.takeLoginVerifier(redirect.getQueryParameter("state"))
+        if (verifier == null) {
+            Log.w("Tone3000ViewModel", "Ignoring sign-in redirect with unknown state")
+            return
+        }
+        val code = redirect.getQueryParameter("code")
+        if (code == null) {
+            // canceled=true without a code: TONE3000 was closed before signing in
+            val error = redirect.getQueryParameter("error")
+            _toastMessage.tryEmit(if (error == null || error == "access_denied") "Sign-in cancelled" else "Sign-in failed: $error")
+            return
+        }
+        // Set when the user picked a tone in the Select flow
+        val pickedToneId = redirect.getQueryParameter("tone_id")
+        val wasSignedIn = tokenManager.hasTokens()
         viewModelScope.launch {
             _isLoading.value = true
             try {
                 val session = withContext(Dispatchers.IO) {
-                    api.exchangeApiKey(apiKey)
+                    api.exchangeCode(code, verifier)
                 }
-                if (session != null) {
-                    tokenManager.accessToken = session.access_token
-                    tokenManager.refreshToken = session.refresh_token
-                    _isAuthenticated.value = true
-                    _toastMessage.emit("Logged in successfully")
+                tokenManager.accessToken = session.access_token
+                tokenManager.refreshToken = session.refresh_token
+                _isAuthenticated.value = true
+                if (!wasSignedIn) {
+                    _toastMessage.emit("Signed in to TONE3000")
                     fetchUser()
-                    searchTones() // Refresh search with auth
-                } else {
-                    _error.value = "Authentication failed (no session)"
+                    searchTones()
                 }
+                pickedToneId?.let { openPickedTone(it) }
             } catch (e: Exception) {
-                handleApiError(e, "Authentication failed")
+                // Signed out, the screen shows the sign-in prompt, not _error.
+                _toastMessage.emit("Sign-in failed: ${e.tone3000Message()}")
             } finally {
                 _isLoading.value = false
             }
         }
     }
+
+    private suspend fun openPickedTone(toneId: String) {
+        try {
+            val tone = withContext(Dispatchers.IO) {
+                api.getTone(toneId, _selectedArchitecture.value.value)
+            } ?: return
+            _openTone.emit(tone)
+        } catch (e: Exception) {
+            _toastMessage.emit("Couldn't open the tone: ${e.tone3000Message()}")
+        }
+    }
+
+    /** The format to lock TONE3000's catalog to: only a plugin slot's. */
+    fun selectFlowFormat(): String? = _selectedPlatform.value?.value.takeIf { _formatLocked.value }
 
     fun logout() {
         tokenManager.clear()
         _isAuthenticated.value = false
         _user.value = null
+        _tones.value = emptyList()
+        _error.value = null
         _toastMessage.tryEmit("Logged out")
-        searchTones()
     }
 
-    fun searchTones(query: String = "") {
+    /** Search as the user types, once they pause: search is rate-limited. */
+    fun onQueryChanged(query: String) = searchTones(query, debounceMs = 400)
+
+    /** Start over from page 1; replaces any search or page load in flight. */
+    fun searchTones(query: String = currentQuery, debounceMs: Long = 0) {
         currentQuery = query
-        viewModelScope.launch {
+        searchJob?.cancel()
+        pageJob?.cancel()
+        // Every TONE3000 endpoint needs a session; signed out, the screen
+        // shows the sign-in prompt instead of a 401.
+        if (!tokenManager.hasTokens()) return
+        searchJob = viewModelScope.launch {
+            delay(debounceMs)
             _isLoading.value = true
             _error.value = null
-            currentPage = 1
-            
-            val effectiveQuery = if (_selectedTags.value.isEmpty()) {
-                query
-            } else {
-                val tagsString = _selectedTags.value.joinToString(" ")
-                if (query.isEmpty()) tagsString else "$query $tagsString"
-            }
-
             try {
-                val result = withContext(Dispatchers.IO) {
-                    api.searchTones(
-                        query = effectiveQuery,
-                        page = currentPage,
-                        pageSize = 25,
-                        gear = _selectedGear.value,
-                        sizes = if (_selectedSizes.value.isEmpty()) null else _selectedSizes.value.joinToString("-"),
-                        format = _selectedPlatform.value?.value,
-                        architecture = _selectedArchitecture.value?.value,
-                        calibrated = _isCalibrated.value,
-                        sort = _selectedSort.value.value
-                    )
-                }
-
-                if (result != null) {
-                    _tones.value = result.data
-                    totalPages = result.total_pages
-                    
-                    // If we have a platform filter and didn't get enough results, load more
-                    val platform = _selectedPlatform.value
-                    if (platform != null) {
-                        var currentFilteredCount = result.data.count { it.formatValue()?.lowercase() == platform.value.lowercase() }
-                        while (currentFilteredCount < 10 && currentPage < totalPages) {
-                            currentPage++
-                            val nextPageResult = withContext(Dispatchers.IO) {
-                                api.searchTones(
-                                    query = effectiveQuery,
-                                    page = currentPage,
-                                    pageSize = 25,
-                                    gear = _selectedGear.value,
-                                    sizes = if (_selectedSizes.value.isEmpty()) null else _selectedSizes.value.joinToString("-"),
-                                    format = _selectedPlatform.value?.value,
-                                    architecture = _selectedArchitecture.value?.value,
-                                    calibrated = _isCalibrated.value,
-                                    sort = _selectedSort.value.value
-                                )
-                            }
-                            if (nextPageResult != null) {
-                                _tones.value = _tones.value + nextPageResult.data
-                                currentFilteredCount += nextPageResult.data.count { it.formatValue()?.lowercase() == platform.value.lowercase() }
-                            } else {
-                                break
-                            }
-                        }
-                    }
-                } else {
-                    _error.value = "Failed to load tones (no data)"
-                }
+                val result = withContext(Dispatchers.IO) { fetchPage(1) }
+                currentPage = result.page
+                totalPages = result.totalPages
+                _tones.value = result.tones
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                handleApiError(e, "Failed to load tones")
+                _tones.value = emptyList()
+                handleApiError(e, "Couldn't load tones")
             } finally {
-                _isLoading.value = false
+                // A superseded search must not clear the next one's spinner.
+                if (isActive) _isLoading.value = false
             }
         }
     }
 
     fun loadNextPage() {
-        if (_isLoading.value || currentPage >= totalPages) return
-
-        viewModelScope.launch {
+        if (_isLoading.value || currentPage >= totalPages || !tokenManager.hasTokens()) return
+        pageJob = viewModelScope.launch {
             _isLoading.value = true
-            
-            val effectiveQuery = if (_selectedTags.value.isEmpty()) {
-                currentQuery
-            } else {
-                val tagsString = _selectedTags.value.joinToString(" ")
-                if (currentQuery.isEmpty()) tagsString else "$currentQuery $tagsString"
-            }
-
             try {
-                var moreNeeded = true
-                val platform = _selectedPlatform.value
-                
-                while (moreNeeded && currentPage < totalPages) {
-                    currentPage++
-                    val result = withContext(Dispatchers.IO) {
-                        api.searchTones(
-                            query = effectiveQuery,
-                            page = currentPage,
-                            pageSize = 25,
-                            gear = _selectedGear.value,
-                            sizes = if (_selectedSizes.value.isEmpty()) null else _selectedSizes.value.joinToString("-"),
-                            format = _selectedPlatform.value?.value,
-                            architecture = _selectedArchitecture.value?.value,
-                            calibrated = _isCalibrated.value,
-                            sort = _selectedSort.value.value
-                        )
-                    }
-
-                    if (result != null) {
-                        _tones.value = _tones.value + result.data
-                        
-                        // If no platform filter, one page is enough.
-                        // If platform filter active, continue until we get at least some matches
-                        if (platform == null) {
-                            moreNeeded = false
-                        } else {
-                            val newMatches = result.data.count { it.formatValue()?.lowercase() == platform.value.lowercase() }
-                            if (newMatches > 0) {
-                                moreNeeded = false
-                            }
-                        }
-                    } else {
-                        moreNeeded = false
-                    }
-                }
+                val result = withContext(Dispatchers.IO) { fetchPage(currentPage + 1) }
+                currentPage = result.page
+                totalPages = result.totalPages
+                // Results can shift between pages; don't list a tone twice.
+                val shown = _tones.value.mapTo(HashSet()) { it.id }
+                _tones.value = _tones.value + result.tones.filter { it.id !in shown }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                handleApiError(e, "Failed to load more tones")
+                handleApiError(e, "Couldn't load more tones")
             } finally {
-                _isLoading.value = false
+                if (isActive) _isLoading.value = false
             }
         }
+    }
+
+    /** Tones from [page] on, and the page they ended at. */
+    private class PageResult(val tones: List<Tone>, val page: Int, val totalPages: Int)
+
+    private fun fetchPage(page: Int): PageResult {
+        val list = _tab.value.path
+        if (list == null) {
+            val result = api.searchTones(
+                query = currentQuery,
+                page = page,
+                pageSize = SEARCH_PAGE_SIZE,
+                gear = _selectedGear.value,
+                tags = _selectedTags.value.joinToString("_").ifEmpty { null },
+                sizes = _selectedSizes.value.joinToString("_").ifEmpty { null },
+                format = _selectedPlatform.value?.value,
+                architecture = _selectedArchitecture.value.value,
+                calibrated = _calibratedOnly.value,
+                verified = _verifiedOnly.value,
+                sort = _selectedSort.value?.value
+            ) ?: throw IOException("Empty search response")
+            return PageResult(result.data, page, result.total_pages)
+        }
+        // The user's lists can't filter by format, so filter here, reading on
+        // while a page has nothing in the format the plugin slot needs.
+        // Downloaded is the account's history, from every device: list the
+        // tones that still have files on this one.
+        val format = _selectedPlatform.value?.value
+        val onDeviceOnly = _tab.value == ToneTab.DOWNLOADED
+        val filesDir = getApplication<Application>().filesDir
+        var current = page
+        while (true) {
+            val result = api.getLibrary(list, current, LIBRARY_PAGE_SIZE, _selectedGear.value, currentQuery)
+            val tones = result.data.filter {
+                (format == null || it.formatValue().equals(format, ignoreCase = true)) &&
+                    (!onDeviceOnly || ToneFileUtils.isToneOnDevice(filesDir, it))
+            }
+            if (tones.isNotEmpty() || current >= result.total_pages) {
+                return PageResult(tones, current, result.total_pages)
+            }
+            current++
+        }
+    }
+
+    private companion object {
+        /** The most /tones/search returns per page. */
+        const val SEARCH_PAGE_SIZE = 25
+        /** The user's lists allow up to 100. */
+        const val LIBRARY_PAGE_SIZE = 50
     }
 }

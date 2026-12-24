@@ -695,8 +695,13 @@ bool WineHostProcess::bootServicesIfNeeded() {
         int lfd = ::open(bootLog.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (lfd >= 0) { ::dup2(lfd, 1); ::dup2(lfd, 2); if (lfd > 2) ::close(lfd); }
         setupWineEnvChild(cfg_);
-        /* Minimal WINEDEBUG — wineboot is normally chatty under +all. */
-        ::setenv("WINEDEBUG", "-all,err+all", 1);
+        /* Minimal WINEDEBUG — wineboot is normally chatty under +all.
+         * +service: services.exe (started here, inherits this env and logs
+         * to this file) fails StartService(RpcSs) on paths that don't ERR,
+         * so trace it to get the error code; warn+ole shows rpcss's own
+         * init failure. +service traces every service-manager call, a few
+         * lines each; outside startup those calls are rare. */
+        ::setenv("WINEDEBUG", "-all,err+all,+service,warn+ole", 1);
 
         std::string wineBoot = cfg_.winePrefix +
             "/drive_c/windows/system32/wineboot.exe";
@@ -802,7 +807,7 @@ bool WineHostProcess::bootServicesIfNeeded() {
             int lfd = ::open(rpcLog.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (lfd >= 0) { ::dup2(lfd, 1); ::dup2(lfd, 2); if (lfd > 2) ::close(lfd); }
             setupWineEnvChild(cfg_);
-            ::setenv("WINEDEBUG", "-all,err+all", 1);
+            ::setenv("WINEDEBUG", "-all,err+all,+service,warn+ole", 1);
             std::string rpcss = cfg_.winePrefix +
                 "/drive_c/windows/system32/rpcss.exe";
             std::vector<std::string> a = { cfg_.wineBinary, rpcss };
@@ -862,11 +867,8 @@ bool WineHostProcess::start() {
              cfg_.wineBinary.c_str(), std::strerror(errno));
         return false;
     }
-    /* vstpoc 2026-05-25: auto-rewrite primaryExe to vst3_host.exe when the
-     * first plugin path ends in .vst3. The Kotlin side ships both binaries
-     * via stageAsset; staying in C++ keeps the format detection in one
-     * place (don't need parallel Kotlin logic). The vst3 host speaks the
-     * same VstpocShared protocol so everything else here is unchanged. */
+    /* WineSetup stages the optional VST3 host beside the VST2 hosts.
+     * A VST2-only build cannot launch a .vst3 plugin. */
     if (!cfg_.pluginPaths.empty()) {
         const std::string& first = cfg_.pluginPaths.front();
         if (first.size() > 5 &&
@@ -882,6 +884,7 @@ bool WineHostProcess::start() {
             } else {
                 LOGE("WineHostProcess: .vst3 plugin needs %s but it's not staged",
                      vst3Exe.c_str());
+                return false;
             }
         }
     }
@@ -1294,8 +1297,10 @@ bool WineHostProcess::start() {
             // useful for diagnosing version-check failures. +reg would also
             // help but explodes log size (every registry hit), so leave it
             // off; flip on temporarily when version-spoof tuning is needed.
+            // +service: the StartService(RpcSs) calls behind combase's
+            // "Failed to start RpcSs service" (see bootServicesIfNeeded).
             ::setenv("WINEDEBUG",
-                     "-all,err+all,trace+loaddll,trace+module,trace+ver", 1);
+                     "-all,err+all,trace+loaddll,trace+module,trace+ver,+service", 1);
         } else {
             /* Build-time toggle for submenu / X11 driver tracing. Enable
              * temporarily when diagnosing menu-related bugs; flip back to
@@ -1466,6 +1471,19 @@ bool WineHostProcess::start() {
      * whether it's CPU-bound (FEX JIT loop) or kernel-blocked. */
     startWatchdog();
 
+    return true;
+}
+
+bool WineHostProcess::isAlive() {
+    if (pid_ <= 0) return false;
+    int status = 0;
+    pid_t r = ::waitpid(pid_, &status, WNOHANG);
+    if (r == 0) return true;
+    if (r == pid_ || (r < 0 && errno == ECHILD)) {
+        LOGW("WineHostProcess: pid=%d exited unexpectedly (status=%d)", pid_, status);
+        pid_ = -1;
+        return false;
+    }
     return true;
 }
 

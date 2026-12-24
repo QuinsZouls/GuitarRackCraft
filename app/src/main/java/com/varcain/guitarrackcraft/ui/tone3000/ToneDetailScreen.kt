@@ -19,14 +19,10 @@
 
 package com.varcain.guitarrackcraft.ui.tone3000
 
-import android.content.Intent
-import android.net.Uri
-import java.net.URLEncoder
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
@@ -34,6 +30,8 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Person
@@ -52,8 +50,9 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import java.text.NumberFormat
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ToneDetailScreen(
     toneId: String,
@@ -69,10 +68,10 @@ fun ToneDetailScreen(
     val isLoading by viewModel.isLoading.collectAsState()
     val error by viewModel.error.collectAsState()
     val modelsError by viewModel.modelsError.collectAsState()
-    val downloadedIds by viewModel.downloadedModelIds.collectAsState()
+    val localFiles by viewModel.localFiles.collectAsState()
+    val modelDownloadProgress by viewModel.modelDownloadProgress.collectAsState()
     val hasSourcePlugin = sourcePluginIndex >= 0
     val context = LocalContext.current
-    val filesDir = context.filesDir
     val snackbarHostState = remember { SnackbarHostState() }
 
     LaunchedEffect(sourcePluginIndex, sourceSlot) {
@@ -203,6 +202,27 @@ fun ToneDetailScreen(
                                 )
                             }
 
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(8.dp)
+                            ) {
+                                IconButton(onClick = { viewModel.toggleFavorite() }) {
+                                    Icon(
+                                        if (currentTone.is_favorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                                        contentDescription = if (currentTone.is_favorite) "Remove from favorites" else "Add to favorites",
+                                        tint = if (currentTone.is_favorite) Color(0xFFFF5A79) else Color.White
+                                    )
+                                }
+                                IconButton(onClick = { context.openUrl(currentTone.url) }) {
+                                    Icon(
+                                        Icons.Default.OpenInNew,
+                                        contentDescription = "Open on TONE3000",
+                                        tint = Color.White
+                                    )
+                                }
+                            }
+
                             // Title overlaid at bottom
                             Column(
                                 modifier = Modifier
@@ -225,44 +245,17 @@ fun ToneDetailScreen(
                             modifier = Modifier.padding(horizontal = 16.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            // Author row
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                val avatarUrl = currentTone.user?.avatar_url
-                                if (avatarUrl != null) {
-                                    AsyncImage(
-                                        model = ImageRequest.Builder(context)
-                                            .data(avatarUrl)
-                                            .size(64, 64)
-                                            .crossfade(true)
-                                            .build(),
-                                        contentDescription = null,
-                                        modifier = Modifier
-                                            .size(24.dp)
-                                            .clip(CircleShape),
-                                        contentScale = ContentScale.Crop
-                                    )
-                                } else {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        modifier = Modifier.size(24.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                Icons.Default.Person,
-                                                contentDescription = null,
-                                                modifier = Modifier.size(14.dp),
-                                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                                            )
-                                        }
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
+                            CreatorLine(
+                                user = currentTone.user,
+                                avatarSize = 24.dp,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+
+                            currentTone.makes?.takeIf { it.isNotEmpty() }?.let { makes ->
                                 Text(
-                                    text = currentTone.user?.username ?: "Unknown",
+                                    text = makes.joinToString(", ") { it.name },
                                     style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
 
@@ -303,17 +296,17 @@ fun ToneDetailScreen(
                         ) {
                             StatItem(
                                 icon = Icons.Default.Layers,
-                                value = "${currentTone.modelCountFor(Architecture.fromValue(architecture))}",
-                                label = "Models"
+                                value = currentTone.fileCountLabel(Architecture.fromValue(architecture)).substringBefore(' '),
+                                label = if (currentTone.isIr()) "IRs" else "Models"
                             )
                             StatItem(
                                 icon = Icons.Default.CloudDownload,
-                                value = "${currentTone.downloads_count}",
+                                value = NumberFormat.getIntegerInstance().format(currentTone.downloads_count),
                                 label = "Downloads"
                             )
                             StatItem(
                                 icon = Icons.Default.Favorite,
-                                value = "${currentTone.favorites_count}",
+                                value = NumberFormat.getIntegerInstance().format(currentTone.favorites_count),
                                 label = "Favorites"
                             )
                         }
@@ -347,10 +340,28 @@ fun ToneDetailScreen(
                         }
                     }
 
+                    currentTone.tags?.takeIf { it.isNotEmpty() }?.let { tags ->
+                        item {
+                            FlowRow(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                tags.forEach { tag ->
+                                    ToneBadge(
+                                        text = tag.name,
+                                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Models header
                     item {
                         Text(
-                            text = "Available Models",
+                            text = if (currentTone.isIr()) "IRs" else "Models",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 12.dp)
@@ -381,19 +392,16 @@ fun ToneDetailScreen(
                                         color = MaterialTheme.colorScheme.onErrorContainer,
                                         style = MaterialTheme.typography.bodyMedium
                                     )
-                                    if (modelsError!!.contains("login", ignoreCase = true)) {
+                                    if (modelsError!!.startsWith("Sign in")) {
                                         Button(
                                             onClick = {
-                                                val redirectUrl = URLEncoder.encode("guitarrackcraft://tone3000auth", "UTF-8")
-                                                val url = "https://www.tone3000.com/api/v1/auth?redirect_url=$redirectUrl"
-                                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                                                context.startActivity(intent)
+                                                Tone3000Auth.startLogin(context)
                                             },
                                             shape = RoundedCornerShape(12.dp)
                                         ) {
                                             Icon(Icons.Default.Person, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(modifier = Modifier.width(8.dp))
-                                            Text("Login to TONE3000")
+                                            Text("Sign in to TONE3000")
                                         }
                                     }
                                 }
@@ -413,12 +421,14 @@ fun ToneDetailScreen(
                         }
                     } else {
                         items(models) { model ->
-                            val isDownloaded = downloadedIds.contains(model.id) ||
-                                    ToneFileUtils.isModelDownloaded(filesDir, currentTone, model)
+                            val isDownloaded = model.id in localFiles.modelIds
                             ModelItem(
                                 model = model,
+                                tone = currentTone,
                                 isDownloaded = isDownloaded,
                                 hasSourcePlugin = hasSourcePlugin,
+                                downloadProgress = modelDownloadProgress[model.id],
+                                onDelete = { viewModel.deleteModel(currentTone, model) },
                                 onDownload = {
                                     if (isDownloaded && hasSourcePlugin) {
                                         viewModel.loadModelToPlugin(currentTone, model)
@@ -428,6 +438,9 @@ fun ToneDetailScreen(
                                 }
                             )
                         }
+                    }
+                    otherLocalFiles(localFiles.otherFiles, Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                        viewModel.deleteLocalFile(currentTone, it)
                     }
 
                     item {
@@ -465,10 +478,14 @@ private fun StatItem(icon: ImageVector, value: String, label: String) {
 @Composable
 fun ModelItem(
     model: Model,
+    tone: Tone,
     isDownloaded: Boolean = false,
     hasSourcePlugin: Boolean = false,
+    downloadProgress: ModelDownloadProgress? = null,
+    onDelete: () -> Unit,
     onDownload: () -> Unit
 ) {
+    val isInProgress = downloadProgress?.isInProgress == true
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -478,91 +495,114 @@ fun ModelItem(
         ),
         shape = RoundedCornerShape(12.dp)
     ) {
-        Row(
-            modifier = Modifier
-                .padding(12.dp)
-                .fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = model.name,
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ToneBadge(
-                        text = ModelSize.fromString(model.size),
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .padding(12.dp)
+                    .fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = model.name,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    model.formatValue()?.let {
-                        ToneBadge(
-                            text = Platform.fromString(it),
-                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                        )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        model.size?.let {
+                            ToneBadge(
+                                text = ModelSize.fromString(it),
+                                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                        model.formatValue(tone)?.let {
+                            ToneBadge(
+                                text = Platform.fromString(it),
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                        model.architecture_version?.let {
+                            ToneBadge(
+                                text = Architecture.fromString(it),
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
                     }
-                    model.architecture_version?.let {
-                        ToneBadge(
-                            text = Architecture.fromString(it),
-                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                        )
+                }
+                if (isDownloaded && !isInProgress) DeleteFromDeviceButton(onDelete)
+                when {
+                    isInProgress -> {
+                        FilledIconButton(
+                            onClick = {},
+                            enabled = false,
+                            modifier = Modifier.size(40.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                disabledContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+                            )
+                        ) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = "Downloading",
+                                modifier = Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    isDownloaded && hasSourcePlugin -> {
+                        FilledIconButton(
+                            onClick = onDownload,
+                            modifier = Modifier.size(40.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = Color(0xFF4CAF50)
+                            )
+                        ) {
+                            Icon(
+                                Icons.Default.PlayArrow,
+                                contentDescription = "Load",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                    isDownloaded -> {
+                        FilledIconButton(
+                            onClick = {},
+                            enabled = false,
+                            modifier = Modifier.size(40.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant
+                            )
+                        ) {
+                            Icon(
+                                Icons.Default.Check,
+                                contentDescription = "Downloaded",
+                                modifier = Modifier.size(20.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    else -> {
+                        FilledIconButton(
+                            onClick = onDownload,
+                            modifier = Modifier.size(40.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primary
+                            )
+                        ) {
+                            Icon(
+                                Icons.Default.Download,
+                                contentDescription = "Download",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
-            when {
-                isDownloaded && hasSourcePlugin -> {
-                    FilledIconButton(
-                        onClick = onDownload,
-                        modifier = Modifier.size(40.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = Color(0xFF4CAF50)
-                        )
-                    ) {
-                        Icon(
-                            Icons.Default.PlayArrow,
-                            contentDescription = "Load",
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-                isDownloaded -> {
-                    FilledIconButton(
-                        onClick = {},
-                        enabled = false,
-                        modifier = Modifier.size(40.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                            disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                    ) {
-                        Icon(
-                            Icons.Default.Check,
-                            contentDescription = "Downloaded",
-                            modifier = Modifier.size(20.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                else -> {
-                    FilledIconButton(
-                        onClick = onDownload,
-                        modifier = Modifier.size(40.dp),
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.primary
-                        )
-                    ) {
-                        Icon(
-                            Icons.Default.Download,
-                            contentDescription = "Download",
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
+            downloadProgress?.let { ModelDownloadProgressBar(it) }
         }
     }
 }

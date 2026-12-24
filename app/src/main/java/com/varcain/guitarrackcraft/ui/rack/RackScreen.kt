@@ -22,6 +22,7 @@ package com.varcain.guitarrackcraft.ui.rack
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -60,6 +61,7 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.StopCircle
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.*
@@ -92,7 +94,16 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.text.InlineTextContent
@@ -112,12 +123,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.varcain.guitarrackcraft.engine.AudioSettingsManager
+import com.varcain.guitarrackcraft.engine.CardUi
 import com.varcain.guitarrackcraft.engine.RackManager
 import com.varcain.guitarrackcraft.engine.X11Bridge
 import com.varcain.guitarrackcraft.engine.PluginInfo
 import com.varcain.guitarrackcraft.engine.UiType
+import com.varcain.guitarrackcraft.ui.playback.MiniPlayer
+import com.varcain.guitarrackcraft.ui.playback.PlaybackSheet
+import com.varcain.guitarrackcraft.ui.playback.rememberPlaybackSnackbars
 import com.varcain.guitarrackcraft.ui.modgui.InlineModguiView
 import com.varcain.guitarrackcraft.ui.x11.PluginX11UiView
 import com.varcain.guitarrackcraft.ui.x11.X11DisplayManager
@@ -142,6 +158,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.toMutableStateList
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
 import androidx.compose.animation.core.spring
@@ -149,60 +166,129 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 
-/** Item positions for drag-drop: (top in viewport px, height px) per plugin index. */
+/**
+ * Compute the vertical graphicsLayer translation that keeps the zoomed-out rack
+ * framed inside the viewport at any scroll position (and seamlessly continuous
+ * across the transition where the scaled rack fits inside the viewport).
+ */
+private fun computeZoomTranslationY(
+    scrollY: Float,
+    contentHeight: Float,
+    viewportHeight: Float,
+    scale: Float
+): Float {
+    if (contentHeight <= viewportHeight || scale >= 1f) return 0f
+    val scaledHeight = contentHeight * scale
+    if (scaledHeight <= viewportHeight) return scrollY
+    val maxScroll = (contentHeight - viewportHeight).coerceAtLeast(1f)
+    return (scrollY / maxScroll) * contentHeight * (1f - scale)
+}
+
+/**
+ * Item positions for drag-drop: unscaled (top in plugin-list px, height px) per plugin index.
+ * Finger coordinates are tracked in viewport space and mapped into unscaled content space
+ * through the inverse zoom transform so dragging stays 1:1 under the finger across zoom-out
+ * and edge auto-scroll.
+ */
 private class ScrollableDragDropState(
-    private val itemPositions: () -> List<Pair<Int, Int>>,
-    private val onMove: (Int, Int) -> Unit
+    private val itemPositions: MutableList<Pair<Int, Int>>,
+    private val pluginListTop: () -> Float,
+    private val onMove: (from: Int, to: Int, displacedOffsetPx: Float) -> Unit
 ) {
     var draggedIndex by mutableStateOf<Int?>(null)
         private set
     var draggedOffset by mutableFloatStateOf(0f)
         private set
-    private var draggedInitialTop = 0
+    var fingerScreenY by mutableFloatStateOf(0f)
+        private set
+
+    private var grabOffsetInItem = 0f
     private var originalIndex = -1
 
-    fun onDragStart(viewportY: Float) {
-        val positions = itemPositions()
-        val y = viewportY.toInt()
-        val idx = positions.indexOfFirst { (top, h) -> y in top until (top + h) }
+    private fun screenToContentY(
+        screenY: Float,
+        scrollY: Float,
+        scale: Float,
+        zoomTranslationY: Float
+    ): Float {
+        val safeScale = scale.coerceAtLeast(0.1f)
+        return (screenY + scrollY - zoomTranslationY) / safeScale
+    }
+
+    fun onDragStart(
+        screenY: Float,
+        scrollY: Float,
+        scale: Float,
+        zoomTranslationY: Float
+    ) {
+        val listTop = pluginListTop()
+        val contentY = screenToContentY(screenY, scrollY, scale, zoomTranslationY)
+        val yInList = (contentY - listTop).toInt()
+        val idx = itemPositions.indexOfFirst { (top, h) -> h > 0 && yInList in top until (top + h) }
         if (idx < 0) return
         draggedIndex = idx
         originalIndex = idx
-        val (top, height) = positions[idx]
-        draggedInitialTop = top + height / 2
+        fingerScreenY = screenY
+        grabOffsetInItem = (contentY - listTop) - itemPositions[idx].first
         draggedOffset = 0f
     }
 
-    fun onDrag(change: Float) {
-        draggedOffset += change
-        val dragged = draggedIndex ?: return
-        val positions = itemPositions()
-        if (dragged >= positions.size) return
-        val (draggedTop, draggedHeight) = positions[dragged]
-        val offsetPx = draggedOffset.toInt()
-        // Use center-to-midpoint: swap when dragged center passes neighbor's midpoint.
-        // This prevents oscillation at boundaries (edge-based triggers jitter).
-        val draggedCenter = draggedTop + draggedHeight / 2 + offsetPx
+    fun onDragTo(
+        screenY: Float,
+        scrollY: Float,
+        scale: Float,
+        zoomTranslationY: Float
+    ) {
+        fingerScreenY = screenY
+        updatePosition(scrollY, scale, zoomTranslationY)
+    }
 
-        val below = (dragged + 1 until positions.size).firstOrNull()
-        val above = (dragged - 1 downTo 0).firstOrNull()
-        val targetIndex = when {
-            below != null && draggedCenter > positions[below].first + positions[below].second / 2 -> below
-            above != null && draggedCenter < positions[above].first + positions[above].second / 2 -> above
-            else -> null
-        }
-        if (targetIndex != null && targetIndex != dragged) {
-            onMove(dragged, targetIndex)
-            val (targetTop, targetHeight) = positions[targetIndex]
-            val shift = if (targetIndex > dragged) {
-                (targetTop + targetHeight) - (draggedTop + draggedHeight)
+    fun updatePosition(
+        scrollY: Float,
+        scale: Float,
+        zoomTranslationY: Float
+    ) {
+        var dragged = draggedIndex ?: return
+        if (dragged >= itemPositions.size) return
+
+        val listTop = pluginListTop()
+        val fingerInList = screenToContentY(fingerScreenY, scrollY, scale, zoomTranslationY) - listTop
+        val desiredTop = fingerInList - grabOffsetInItem
+
+        // Update itemPositions synchronously on each swap so high-rate touch events
+        // never read stale pre-layout positions before the next Compose layout pass.
+        while (true) {
+            val (draggedTop, draggedHeight) = itemPositions[dragged]
+            val draggedCenter = desiredTop + draggedHeight / 2f
+
+            val below = if (dragged + 1 < itemPositions.size) dragged + 1 else null
+            val above = if (dragged - 1 >= 0) dragged - 1 else null
+            val targetIndex = when {
+                below != null && draggedCenter > itemPositions[below].first + itemPositions[below].second / 2f -> below
+                above != null && draggedCenter < itemPositions[above].first + itemPositions[above].second / 2f -> above
+                else -> null
+            } ?: break
+
+            val (targetTop, targetHeight) = itemPositions[targetIndex]
+            val newDisplacedTop: Int
+            if (targetIndex > dragged) {
+                val gap = targetTop - (draggedTop + draggedHeight)
+                newDisplacedTop = draggedTop
+                itemPositions[dragged] = newDisplacedTop to targetHeight
+                itemPositions[targetIndex] = (draggedTop + targetHeight + gap) to draggedHeight
             } else {
-                targetTop - draggedTop
+                val gap = draggedTop - (targetTop + targetHeight)
+                newDisplacedTop = targetTop + draggedHeight + gap
+                itemPositions[targetIndex] = targetTop to draggedHeight
+                itemPositions[dragged] = newDisplacedTop to targetHeight
             }
-            draggedInitialTop += shift
-            draggedOffset -= shift
+            val displacedOffsetPx = (targetTop - newDisplacedTop).toFloat()
+            onMove(dragged, targetIndex, displacedOffsetPx)
+            dragged = targetIndex
             draggedIndex = targetIndex
         }
+
+        draggedOffset = desiredTop - itemPositions[dragged].first
     }
 
     fun onDragEnd(): Pair<Int, Int>? {
@@ -224,10 +310,13 @@ private class ScrollableDragDropState(
 
 @Composable
 private fun rememberScrollableDragDropState(
-    itemPositions: () -> List<Pair<Int, Int>>,
-    onMove: (Int, Int) -> Unit
+    itemPositions: MutableList<Pair<Int, Int>>,
+    pluginListTop: () -> Float,
+    onMove: (from: Int, to: Int, displacedOffsetPx: Float) -> Unit
 ): ScrollableDragDropState {
-    return remember(itemPositions, onMove) { ScrollableDragDropState(itemPositions, onMove) }
+    return remember(itemPositions, pluginListTop, onMove) {
+        ScrollableDragDropState(itemPositions, pluginListTop, onMove)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -278,18 +367,12 @@ fun RackScreen(
     val presetMessage by viewModel.presetMessage.collectAsState()
     val blockingOperation by viewModel.blockingOperation.collectAsState()
 
-    val wavLoaded by viewModel.wavLoaded.collectAsState()
-    val wavDurationSec by viewModel.wavDurationSec.collectAsState()
-    val wavPositionSec by viewModel.wavPositionSec.collectAsState()
-    val isWavPlaying by viewModel.isWavPlaying.collectAsState()
-    val loadedFileName by viewModel.loadedFileName.collectAsState()
-    val wavRepeat by viewModel.wavRepeat.collectAsState()
-    val wavProcessEffects by viewModel.wavProcessEffects.collectAsState()
-
     val isRecording by viewModel.isRecording.collectAsState()
     val recordingDurationSec by viewModel.recordingDurationSec.collectAsState()
 
-    var showWavDialog by rememberSaveable { mutableStateOf(false) }
+    // Open as it was when the app was left
+    var showPlayback by rememberSaveable { mutableStateOf(viewModel.playbackOpen) }
+    LaunchedEffect(showPlayback) { viewModel.playbackOpen = showPlayback }
 
     // Fullscreen state
     var fullscreenPluginIndex by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -317,44 +400,11 @@ fun RackScreen(
     BackHandler(enabled = blockingOperation != null) { }
 
     val scope = rememberCoroutineScope()
-    val wavFilePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        uri?.let { selectedUri ->
-            scope.launch {
-                val cacheFile = File(context.cacheDir, "wav_playback_${System.currentTimeMillis()}.wav")
-                try {
-                    withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(selectedUri)?.use { input ->
-                            cacheFile.outputStream().use { output ->
-                                input.copyTo(output)
-                            }
-                        }
-                    }
-                    val fileName = selectedUri.lastPathSegment ?: cacheFile.name
-                    viewModel.loadWav(cacheFile.absolutePath, fileName)
-                } catch (e: Exception) {
-                    viewModel.loadWav("")
-                }
-            }
-        }
-    }
-
-    // Poll WAV position and handle repeat
-    LaunchedEffect(wavLoaded) {
-        while (wavLoaded) {
-            viewModel.updateWavPosition()
-            delay(200)
-        }
-    }
-    LaunchedEffect(isWavPlaying, wavRepeat, wavPositionSec, wavDurationSec) {
-        if (!isWavPlaying && wavRepeat && wavLoaded && wavDurationSec > 0 && wavPositionSec >= wavDurationSec - 0.3) {
-            viewModel.wavRestart()
-        }
-    }
-
+    val scrollState = rememberScrollState()
+    val metronome = viewModel.metronome
     var showPresetSheet by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val playbackSnackbars = rememberPlaybackSnackbars(viewModel.playback, snackbarHostState)
 
     LaunchedEffect(presetMessage) {
         presetMessage?.let {
@@ -370,11 +420,9 @@ fun RackScreen(
             topBar = {
             if (isFullscreenActive) return@Scaffold
             val statusText = if (isEngineRunning) {
-                var s = "Running · %.1f ms · CPU %.0f%%".format(latencyMs, cpuLoad * 100f)
-                if (xRunCount > 0) s += " · XRuns $xRunCount"
-                if (inputClipping || outputClipping) s += " · Clip!"
-                s
+                "Running · %.1f ms · CPU %.0f%%".format(latencyMs, cpuLoad * 100f)
             } else "Stopped"
+            val clipping = inputClipping || outputClipping
             val statusColor = if (inputClipping || outputClipping)
                 MaterialTheme.colorScheme.error
             else
@@ -454,22 +502,26 @@ fun RackScreen(
                         Spacer(modifier = Modifier.height(cutoutTop))
                     }
 
-                    // Status row
+                    // Status row: as tall as its tallest item, so the status
+                    // line can take its whole height for taps
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .height(IntrinsicSize.Min)
                             .padding(horizontal = 8.dp, vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = statusText,
-                            style = MaterialTheme.typography.bodySmall,
+                        StatusLine(
+                            status = statusText,
+                            xRunCount = if (isEngineRunning) xRunCount else 0,
+                            clipping = clipping,
+                            showClip = isEngineRunning && clipping,
                             color = statusColor,
+                            onResetXRuns = { viewModel.resetXRunCount() },
+                            onResetClipping = { viewModel.resetClipping() },
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable(enabled = inputClipping || outputClipping) {
-                                    viewModel.resetClipping()
-                                }
+                                .fillMaxHeight()
                         )
                         // Quick buffer size selector
                         val bufferLabel = AudioSettingsManager.BUFFER_SIZE_OPTIONS
@@ -551,6 +603,21 @@ fun RackScreen(
                                     }
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("Show metronome") },
+                                    modifier = Modifier.semantics {
+                                        role = Role.Checkbox
+                                        toggleableState = ToggleableState(metronome.visible)
+                                    },
+                                    leadingIcon = {
+                                        Checkbox(checked = metronome.visible, onCheckedChange = null)
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        metronome.toggleVisibility()
+                                        if (metronome.visible) scope.launch { scrollState.scrollTo(0) }
+                                    }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Recordings") },
                                     onClick = {
                                         showOverflowMenu = false
@@ -622,26 +689,10 @@ fun RackScreen(
             bottomBar = {
             if (isFullscreenActive) return@Scaffold
             Column {
-                if (wavLoaded) {
-                    WavPlaybackBar(
-                        fileName = loadedFileName,
-                        positionSec = wavPositionSec,
-                        durationSec = wavDurationSec,
-                        isPlaying = isWavPlaying,
-                        repeat = wavRepeat,
-                        onPlayPause = {
-                            if (isWavPlaying) viewModel.wavPause() else viewModel.wavPlay()
-                        },
-                        onRestart = { viewModel.wavRestart() },
-                        onStop = {
-                            viewModel.wavPause()
-                            viewModel.wavSeek(0.0)
-                        },
-                        onToggleRepeat = { viewModel.wavToggleRepeat() },
-                        onSeek = { viewModel.wavSeek(it) },
-                        onClose = { viewModel.unloadWav() }
-                    )
-                }
+                MiniPlayer(
+                    controller = viewModel.playback,
+                    onOpen = { showPlayback = true },
+                )
                 RackBottomBar(
                     isEngineRunning = isEngineRunning,
                     onToggleEngine = {
@@ -655,7 +706,7 @@ fun RackScreen(
                     isRecording = isRecording,
                     recordingDurationSec = recordingDurationSec,
                     onToggleRecording = { viewModel.toggleRecording(context) },
-                    onOpenWav = { showWavDialog = true }
+                    onOpenPlayback = { showPlayback = true }
                 )
             }
             }
@@ -669,61 +720,37 @@ fun RackScreen(
         )
     }
 
-    // WAV load dialog
-    var showRecordingPicker by remember { mutableStateOf(false) }
-    if (showWavDialog) {
-        WavLoadDialog(
-            isEngineRunning = isEngineRunning,
-            wavLoaded = wavLoaded,
-            fileName = loadedFileName,
-            positionSec = wavPositionSec,
-            durationSec = wavDurationSec,
-            isPlaying = isWavPlaying,
-            repeat = wavRepeat,
-            onLoadWav = { wavFilePickerLauncher.launch("audio/*") },
-            onLoadRecordings = { showRecordingPicker = true },
-            onPlayPause = { if (isWavPlaying) viewModel.wavPause() else viewModel.wavPlay() },
-            onRestart = { viewModel.wavRestart() },
-            onStop = { viewModel.wavPause(); viewModel.wavSeek(0.0) },
-            onToggleRepeat = { viewModel.wavToggleRepeat() },
-            onSeek = { viewModel.wavSeek(it) },
-            onClose = { viewModel.unloadWav() },
-            processEffects = wavProcessEffects,
-            onToggleProcessEffects = { viewModel.wavToggleProcessEffects() },
-            onDismiss = { showWavDialog = false }
-        )
-    }
-    if (showRecordingPicker) {
-        RecordingPickerDialog(
-            onPickRecording = { path, isRaw ->
-                viewModel.setWavProcessEffects(isRaw)
-                viewModel.loadWav(path, java.io.File(path).name)
-                showRecordingPicker = false
+    if (showPlayback) {
+        PlaybackSheet(
+            metronome = metronome.snapshot().takeIf { metronome.playing },
+            viewModel = viewModel,
+            snackbars = playbackSnackbars,
+            onOpenRecordings = {
+                showPlayback = false
+                onNavigateToRecordings()
             },
-            onDismiss = { showRecordingPicker = false }
+            onDismiss = { showPlayback = false },
         )
     }
         // Drag-reorder state — use scrollable Column so all plugin cards stay in composition (no re-render when scrolling)
         val localPlugins = remember { mutableStateOf(rackPlugins.toMutableStateList()) }
-        val scrollState = rememberScrollState()
-        val viewportTopInRoot = remember { mutableStateOf(0f) }
+        val viewportHeightPxState = remember { mutableFloatStateOf(0f) }
+        val contentHeightPxState = remember { mutableFloatStateOf(0f) }
+        val pluginListTopInContent = remember { mutableFloatStateOf(0f) }
         val itemPositions = remember { mutableStateListOf<Pair<Int, Int>>() }
         val swapOffsets = remember { mutableStateMapOf<Long, Float>() }
         val swapAnimTriggers = remember { mutableStateMapOf<Long, Int>() }
         val dragDropState = rememberScrollableDragDropState(
-            itemPositions = { itemPositions.toList() },
-            onMove = { from, to ->
+            itemPositions = itemPositions,
+            pluginListTop = { pluginListTopInContent.floatValue },
+            onMove = { from, to, displacedOffsetPx ->
                 val list = localPlugins.value
                 if (from in list.indices && to in list.indices) {
                     val displaced = list[to]
-                    val positions = itemPositions.toList()
-                    if (from < positions.size && to < positions.size) {
-                        val displacement = (positions[to].first - positions[from].first).toFloat()
-                        if (displacement != 0f) {
-                            swapOffsets[displaced.instanceId] = displacement
-                            swapAnimTriggers[displaced.instanceId] =
-                                (swapAnimTriggers[displaced.instanceId] ?: 0) + 1
-                        }
+                    if (displacedOffsetPx != 0f) {
+                        swapOffsets[displaced.instanceId] = displacedOffsetPx
+                        swapAnimTriggers[displaced.instanceId] =
+                            (swapAnimTriggers[displaced.instanceId] ?: 0) + 1
                     }
                     val item = list.removeAt(from)
                     list.add(to, item)
@@ -747,11 +774,67 @@ fun RackScreen(
         }
 
         val isDragging = dragDropState.draggedIndex != null
-        val listScale by animateFloatAsState(
+        val listScaleState = animateFloatAsState(
             targetValue = if (isDragging) 0.7f else 1f,
             animationSpec = tween(durationMillis = 250),
             label = "rackZoom"
         )
+        val listScale = listScaleState.value
+        val rackDensity = LocalDensity.current
+        val edgeZonePx = remember(rackDensity) { with(rackDensity) { 80.dp.toPx() } }
+        val maxAutoScrollSpeedPx = remember(rackDensity) { with(rackDensity) { 650.dp.toPx() } }
+
+        // Keep the dragged card pinned under the finger while zoom animates and
+        // smoothly auto-scroll when dragging near the top or bottom viewport edge.
+        LaunchedEffect(isDragging) {
+            if (!isDragging) return@LaunchedEffect
+            var lastFrameNs = 0L
+            var scrollRemainder = 0f
+            while (isActive) {
+                withFrameNanos { frameNs ->
+                    val dtSec = if (lastFrameNs == 0L) 0f
+                        else ((frameNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    lastFrameNs = frameNs
+
+                    val vpH = viewportHeightPxState.floatValue
+                    val contentH = contentHeightPxState.floatValue
+                    val scale = listScaleState.value
+
+                    if (dtSec > 0f && vpH > 0f && contentH * scale > vpH && scrollState.maxValue > 0) {
+                        val edgeZone = minOf(edgeZonePx, vpH * 0.18f)
+                        val fingerY = dragDropState.fingerScreenY
+                        val scrollDelta = when {
+                            fingerY < edgeZone -> {
+                                val factor = ((edgeZone - fingerY) / edgeZone).coerceIn(0f, 1f)
+                                -maxAutoScrollSpeedPx * factor * factor * dtSec
+                            }
+                            fingerY > vpH - edgeZone -> {
+                                val factor = ((fingerY - (vpH - edgeZone)) / edgeZone).coerceIn(0f, 1f)
+                                maxAutoScrollSpeedPx * factor * factor * dtSec
+                            }
+                            else -> 0f
+                        }
+                        if (scrollDelta != 0f) {
+                            scrollRemainder += scrollDelta
+                            val intDelta = scrollRemainder.toInt()
+                            if (intDelta != 0) {
+                                scrollRemainder -= intDelta
+                                val clamped = (scrollState.value + intDelta).coerceIn(0, scrollState.maxValue)
+                                if (clamped != scrollState.value) {
+                                    scrollState.dispatchRawDelta((clamped - scrollState.value).toFloat())
+                                }
+                            }
+                        } else {
+                            scrollRemainder = 0f
+                        }
+                    }
+
+                    val scrollY = scrollState.value.toFloat()
+                    val ty = computeZoomTranslationY(scrollY, contentH, vpH, scale)
+                    dragDropState.updatePosition(scrollY, scale, ty)
+                }
+            }
+        }
 
         // Block scroll dispatching while a drag is active
         val dragScrollBlocker = remember {
@@ -768,23 +851,43 @@ fun RackScreen(
                 .padding(if (isFullscreenActive) PaddingValues(0.dp) else padding)
         ) {
             val viewportHeight = maxHeight
-            val contentHeight = (viewportHeight / listScale).coerceAtLeast(viewportHeight)
+            viewportHeightPxState.floatValue = constraints.maxHeight.toFloat()
+            val zoomTranslationY = computeZoomTranslationY(
+                scrollY = scrollState.value.toFloat(),
+                contentHeight = contentHeightPxState.floatValue,
+                viewportHeight = viewportHeightPxState.floatValue,
+                scale = listScale
+            )
             Column(
                 modifier = Modifier
                     .fillMaxSize()
                     .then(if (isFullscreenActive) Modifier else Modifier.nestedScroll(dragScrollBlocker))
                     .then(if (isFullscreenActive) Modifier else Modifier.verticalScroll(scrollState))
-                    .onGloballyPositioned { coords ->
-                        viewportTopInRoot.value = coords.boundsInWindow().top
-                    }
                     .then(if (isFullscreenActive) Modifier else Modifier.pointerInput(Unit) {
                     detectDragGesturesAfterLongPress(
                         onDragStart = { offset ->
-                            dragDropState.onDragStart(offset.y)
+                            val scrollY = scrollState.value.toFloat()
+                            val scale = listScaleState.value
+                            val ty = computeZoomTranslationY(
+                                scrollY,
+                                contentHeightPxState.floatValue,
+                                viewportHeightPxState.floatValue,
+                                scale
+                            )
+                            // pointerInput is inner to verticalScroll, so offset.y = screenY + scrollY
+                            dragDropState.onDragStart(offset.y - scrollY, scrollY, scale, ty)
                         },
-                        onDrag = { change, dragAmount ->
+                        onDrag = { change, _ ->
                             change.consume()
-                            dragDropState.onDrag(dragAmount.y)
+                            val scrollY = scrollState.value.toFloat()
+                            val scale = listScaleState.value
+                            val ty = computeZoomTranslationY(
+                                scrollY,
+                                contentHeightPxState.floatValue,
+                                viewportHeightPxState.floatValue,
+                                scale
+                            )
+                            dragDropState.onDragTo(change.position.y - scrollY, scrollY, scale, ty)
                         },
                         onDragEnd = {
                             dragDropState.onDragEnd()?.let { (from, to) ->
@@ -800,10 +903,14 @@ fun RackScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(if (isDragging) Modifier.height(contentHeight) else Modifier.wrapContentHeight())
+                        .wrapContentHeight()
+                        .onGloballyPositioned { coords ->
+                            contentHeightPxState.floatValue = coords.size.height.toFloat()
+                        }
                         .graphicsLayer {
                             scaleX = listScale
                             scaleY = listScale
+                            translationY = zoomTranslationY
                             transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
                         }
                 ) {
@@ -879,6 +986,10 @@ fun RackScreen(
                 }
                 Spacer(modifier = Modifier.height(8.dp))
             }
+            if (metronome.visible) {
+                MetronomePanel(metronome, isEngineRunning)
+                Spacer(modifier = Modifier.height(8.dp))
+            }
             if (localPlugins.value.isEmpty()) {
                 EmptyRackPlaceholder(
                     modifier = Modifier
@@ -891,7 +1002,10 @@ fun RackScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .then(if (isFullscreenActive) Modifier.fillMaxHeight() else Modifier),
+                        .then(if (isFullscreenActive) Modifier.fillMaxHeight() else Modifier)
+                        .onGloballyPositioned { coords ->
+                            pluginListTopInContent.floatValue = coords.positionInParent().y
+                        },
                     verticalArrangement = if (isFullscreenActive) Arrangement.Top else Arrangement.spacedBy(8.dp)
                 ) {
                     localPlugins.value.forEachIndexed { index, plugin ->
@@ -927,12 +1041,10 @@ fun RackScreen(
                                 .then(if (isThisPluginFullscreen) Modifier.fillMaxHeight() else Modifier)
                                 .then(if (hideThisPlugin) Modifier.height(0.dp) else Modifier)
                                 .onGloballyPositioned { coords ->
-                                    if (index < itemPositions.size) {
-                                        val b = coords.boundsInWindow()
-                                        // Use content-space coordinates (add scrollState.value) to match
-                                        // the pointerInput coordinate space which is inner to verticalScroll
-                                        val viewportRelative = (b.top - viewportTopInRoot.value).toInt()
-                                        itemPositions[index] = (viewportRelative + scrollState.value) to b.height.toInt()
+                                    if (index < itemPositions.size && dragDropState.draggedIndex == null) {
+                                        // Pure unscaled layout coords inside the plugin list Column,
+                                        // unaffected by graphicsLayer zoom or scrollState.
+                                        itemPositions[index] = coords.positionInParent().y.toInt() to coords.size.height
                                     }
                                 }
                         ) {
@@ -1091,6 +1203,95 @@ private fun ResizeHandle(
     }
 }
 
+private const val STATUS_TAP = "tap"
+
+/**
+ * The rack's status, wrapping when it doesn't fit. Tapping "XRuns N" counts
+ * xruns from zero again; tapping "Clip!", or anywhere else while clipping,
+ * resets clipping. Taps above or below the text go to its nearest line.
+ */
+@Composable
+private fun StatusLine(
+    status: String,
+    xRunCount: Int,
+    clipping: Boolean,
+    showClip: Boolean,
+    color: Color,
+    onResetXRuns: () -> Unit,
+    onResetClipping: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val text = buildAnnotatedString {
+        append(status)
+        if (xRunCount > 0) {
+            pushStringAnnotation(STATUS_TAP, "xruns")
+            append(" ·\u00A0XRuns\u00A0$xRunCount")
+            pop()
+        }
+        if (showClip) {
+            pushStringAnnotation(STATUS_TAP, "clip")
+            append(" ·\u00A0Clip!")
+            pop()
+        }
+    }
+    var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val onTap by rememberUpdatedState<(Offset) -> Unit> { position ->
+        when (layout?.annotationAt(position)) {
+            "xruns" -> onResetXRuns()
+            "clip" -> onResetClipping()
+            else -> if (clipping) onResetClipping()
+        }
+    }
+    Box(
+        modifier = modifier
+            .pointerInput(Unit) {
+                detectTapGestures { position ->
+                    // The text is centred in the box
+                    val top = (size.height - (layout?.size?.height ?: 0)) / 2f
+                    onTap(position.copy(y = position.y - top))
+                }
+            }
+            .semantics(mergeDescendants = true) {
+                // A double-tap does what a tap on the line would
+                if (clipping) {
+                    onClick("Reset clipping") { onResetClipping(); true }
+                } else if (xRunCount > 0) {
+                    onClick("Reset xruns") { onResetXRuns(); true }
+                }
+                customActions = buildList {
+                    if (xRunCount > 0) {
+                        add(CustomAccessibilityAction("Reset xruns") { onResetXRuns(); true })
+                    }
+                    if (clipping) {
+                        add(CustomAccessibilityAction("Reset clipping") { onResetClipping(); true })
+                    }
+                }
+            },
+        contentAlignment = Alignment.CenterStart
+    ) {
+        // As wide as the box, so its layout's x matches the box's in RTL too
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodySmall,
+            color = color,
+            onTextLayout = { layout = it },
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+}
+
+/** The [STATUS_TAP] annotation of the character at [position], from the line nearest to it. */
+private fun TextLayoutResult.annotationAt(position: Offset): String? {
+    val line = getLineForVerticalPosition(position.y.coerceIn(0f, size.height.toFloat()))
+    for (i in getLineStart(line) until getLineEnd(line)) {
+        val box = getBoundingBox(i)
+        if (position.x >= box.left && position.x < box.right) {
+            return layoutInput.text.getStringAnnotations(STATUS_TAP, i, i + 1).firstOrNull()?.item
+        }
+    }
+    return null
+}
+
 @Composable
 private fun VuMeter(
     modifier: Modifier = Modifier,
@@ -1170,7 +1371,11 @@ fun PluginCard(
     onNavigateToTone3000: (String?, String?, String?, Int, String?) -> Unit = { _, _, _, _, _ -> },
     modifier: Modifier = Modifier.fillMaxWidth()
 ) {
-    var expanded by rememberSaveable { mutableStateOf(true) }
+    // Shown as it was before the app was left, or before it left composition:
+    // kept by the view model, for this instance
+    var expanded by remember(plugin.instanceId) {
+        mutableStateOf(viewModel.cardUi(plugin.instanceId)?.expanded ?: true)
+    }
     val pluginInfo = remember(pluginIndex) { RackManager.getRackPluginInfo(pluginIndex) }
 
     Card(
@@ -1191,15 +1396,28 @@ fun PluginCard(
                         add(UiType.SLIDERS)
                     }
                 }
-                var currentUiMode by rememberSaveable(pluginInfo.fullId) {
-                    mutableStateOf(viewModel.getPreferredUiTypeForPlugin(pluginInfo))
+                var currentUiMode by remember(plugin.instanceId, pluginInfo.fullId) {
+                    mutableStateOf(
+                        viewModel.cardUi(plugin.instanceId)?.uiMode?.takeIf { it in availableUiTypes }
+                            ?: viewModel.getPreferredUiTypeForPlugin(pluginInfo)
+                    )
                 }
                 LaunchedEffect(pluginIndex, pluginInfo, currentUiMode) {
                     Log.i("GuitarRackCraft.UI", "Plugin[$pluginIndex] ${pluginInfo.name}: chosen UI mode=$currentUiMode (preferred=${pluginInfo.preferredUiType}, available=${pluginInfo.guiTypes})")
                 }
 
-                var x11UserScale by rememberSaveable { mutableStateOf(Float.NaN) }
-                var modguiUserScale by rememberSaveable { mutableStateOf(Float.NaN) }
+                var x11UserScale by remember(plugin.instanceId) {
+                    mutableStateOf(viewModel.cardUi(plugin.instanceId)?.x11Scale ?: Float.NaN)
+                }
+                var modguiUserScale by remember(plugin.instanceId) {
+                    mutableStateOf(viewModel.cardUi(plugin.instanceId)?.modguiScale ?: Float.NaN)
+                }
+                LaunchedEffect(plugin.instanceId, expanded, currentUiMode, x11UserScale, modguiUserScale) {
+                    viewModel.setCardUi(
+                        plugin.instanceId,
+                        CardUi(expanded, currentUiMode, x11UserScale, modguiUserScale)
+                    )
+                }
 
                 // Hoisted dimension state — used by fullscreen button for orientation decision
                 var x11PluginNaturalW by remember { mutableStateOf(0) }
@@ -1422,10 +1640,9 @@ fun PluginCard(
                         if (x11DisplayNumber >= 0) {
                             Log.i("GuitarRackCraft.UI", "Plugin[$pluginIndex]: Releasing X11 display $x11DisplayNumber (removed from rack)")
                             val dispNum = x11DisplayNumber
-                            val pIdx = pluginIndex
                             x11DisplayNumber = -1
                             X11DisplayManager.teardownExecutor.execute {
-                                X11Bridge.destroyPluginUI(pIdx)
+                                X11Bridge.destroyPluginUIForDisplay(dispNum)
                                 X11Bridge.detachAndDestroyX11DisplayIfExists(dispNum)
                                 X11DisplayManager.releaseDisplay(dispNum)
                             }
@@ -1849,6 +2066,22 @@ fun PluginCard(
                 var modelActiveModelName by rememberSaveable { mutableStateOf<String?>(null) }
                 var modelFiles by remember { mutableStateOf<List<java.io.File>>(emptyList()) }
 
+                // Sync active model/IR display name from native plugin state (restored presets,
+                // Tone3000 selections while navigated away, or files picked inside X11 UI).
+                LaunchedEffect(pluginIndex, plugin.instanceId, modelConfig, isRackVisible) {
+                    val cfg = modelConfig ?: return@LaunchedEffect
+                    val path = withContext(Dispatchers.IO) {
+                        RackManager.getPluginFilePath(pluginIndex, cfg.propertyUri)
+                    }
+                    if (!path.isNullOrEmpty() && path != "None") {
+                        modelActiveModelName = if (path == "default") {
+                            cfg.builtInItems.find { it.second == "default" }?.first ?: "Default"
+                        } else {
+                            java.io.File(path).nameWithoutExtension
+                        }
+                    }
+                }
+
                 // Observe model loaded events from external sources (e.g. Tone3000 download)
                 LaunchedEffect(pluginIndex) {
                     RackManager.modelLoadedEvents.collect { event ->
@@ -1955,7 +2188,6 @@ fun PluginCard(
                         pluginInfo.id.contains("aidadsp") -> "aida-x"
                         else -> null
                     }
-                    val initialTag = if (initialPlatform == "aida-x") "aida-x" else null
                     ModelPicker(
                         pluginIndex = pluginIndex,
                         viewModel = viewModel,
@@ -1965,7 +2197,7 @@ fun PluginCard(
                         onModelFilesChanged = { modelFiles = it },
                         onNavigateToTone3000 = {
                             val sourceSlot = modelConfig.propertyUri.substringAfterLast('#', "").ifEmpty { null }
-                            onNavigateToTone3000(initialTag, null, initialPlatform, pluginIndex, sourceSlot)
+                            onNavigateToTone3000(null, null, initialPlatform, pluginIndex, sourceSlot)
                         }
                     )
                 }
@@ -2187,6 +2419,13 @@ private fun getModelPluginConfig(pluginId: String): ModelPluginConfig? = when {
         storageDirs = listOf("neural_models", "aidax_models"),
         placeholder = "No model loaded",
         builtInItems = if (pluginId.contains("neural-amp-modeler")) listOf("Default: NAM Profile" to "default") else emptyList()
+    )
+    pluginId.contains("rt-neural-loader") -> ModelPluginConfig(
+        propertyUri = "http://aidadsp.cc/plugins/aidadsp-bundle/rt-neural-loader#json",
+        extensions = setOf("json", "aidax", "aidadspmodel"),
+        storageDirs = listOf("aidax_models"),
+        placeholder = "No model loaded",
+        builtInItems = listOf("Default: California Clean" to "default")
     )
     pluginId.contains("aidadsp") -> ModelPluginConfig(
         propertyUri = "http://aidadsp.cc/plugins/aidadsp-bundle/rt-neural-generic#json",
@@ -2617,10 +2856,9 @@ private fun X11FilePickerDialog(
                 config.title.contains("Impulse Response") -> "ir"
                 else -> null
             }
-            val initialTag = if (initialPlatform == "aida-x") "aida-x" else null
             val initialGear = if (config.title.contains("Impulse Response")) "ir" else null
             val sourceSlot = sourcePropertyUri.substringAfterLast('#', "").ifEmpty { null }
-            onNavigateToTone3000(initialTag, initialGear, initialPlatform, sourcePluginIndex, sourceSlot)
+            onNavigateToTone3000(null, initialGear, initialPlatform, sourcePluginIndex, sourceSlot)
         },
         onDismiss = onDismiss
     )
@@ -2800,14 +3038,8 @@ private fun ModelPicker(
     val scope = rememberCoroutineScope()
     var modelFiles by remember { mutableStateOf<List<java.io.File>>(emptyList()) }
     var selectedModelIndex by rememberSaveable { mutableStateOf(-1) }
-    var activeModelName by rememberSaveable { mutableStateOf<String?>(null) }
     var isExtracting by remember { mutableStateOf(false) }
     var showDialog by remember { mutableStateOf(false) }
-
-    // Report active model name changes to parent
-    LaunchedEffect(activeModelName) {
-        onActiveModelChanged?.invoke(activeModelName)
-    }
 
     // Report model files changes to parent
     LaunchedEffect(modelFiles) {
@@ -2836,7 +3068,7 @@ private fun ModelPicker(
                         if (models.isNotEmpty()) {
                             modelFiles = models
                             selectedModelIndex = 0
-                            activeModelName = models[0].nameWithoutExtension
+                            onActiveModelChanged?.invoke(models[0].nameWithoutExtension)
                             viewModel.setPluginFilePath(
                                 pluginIndex,
                                 config.propertyUri,
@@ -2864,7 +3096,7 @@ private fun ModelPicker(
 
                 modelFiles = listOf(destFile)
                 selectedModelIndex = 0
-                activeModelName = destFile.nameWithoutExtension
+                onActiveModelChanged?.invoke(destFile.nameWithoutExtension)
                 viewModel.setPluginFilePath(
                     pluginIndex,
                     config.propertyUri,
@@ -2896,7 +3128,7 @@ private fun ModelPicker(
                 } else {
                     java.io.File(path).nameWithoutExtension
                 }
-                activeModelName = name
+                onActiveModelChanged?.invoke(name)
                 viewModel.setPluginFilePath(pluginIndex, config.propertyUri, path)
             },
             onBrowseFiles = {
@@ -2920,7 +3152,7 @@ private fun RackBottomBar(
     isRecording: Boolean,
     recordingDurationSec: Double,
     onToggleRecording: () -> Unit,
-    onOpenWav: () -> Unit
+    onOpenPlayback: () -> Unit
 ) {
     Surface(tonalElevation = 3.dp) {
         Row(
@@ -2951,7 +3183,7 @@ private fun RackBottomBar(
             BottomBarButton(
                 icon = Icons.Default.MusicNote,
                 label = "Playback",
-                onClick = onOpenWav
+                onClick = onOpenPlayback
             )
             BottomBarButton(
                 icon = if (isEngineRunning) Icons.Default.Stop else Icons.Default.PlayArrow,
@@ -2993,298 +3225,6 @@ private fun BottomBarButton(
             color = tint
         )
     }
-}
-
-@Composable
-private fun WavLoadDialog(
-    isEngineRunning: Boolean,
-    wavLoaded: Boolean,
-    fileName: String?,
-    positionSec: Double,
-    durationSec: Double,
-    isPlaying: Boolean,
-    repeat: Boolean,
-    onLoadWav: () -> Unit,
-    onLoadRecordings: () -> Unit,
-    onPlayPause: () -> Unit,
-    onRestart: () -> Unit,
-    onStop: () -> Unit,
-    onToggleRepeat: () -> Unit,
-    onSeek: (Double) -> Unit,
-    onClose: () -> Unit,
-    processEffects: Boolean,
-    onToggleProcessEffects: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Playback") },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onLoadWav,
-                        enabled = isEngineRunning,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Load WAV", style = MaterialTheme.typography.labelMedium)
-                    }
-                    OutlinedButton(
-                        onClick = onLoadRecordings,
-                        enabled = isEngineRunning,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Album, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Recordings", style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable(onClick = onToggleProcessEffects)
-                        .padding(vertical = 4.dp)
-                ) {
-                    Checkbox(
-                        checked = processEffects,
-                        onCheckedChange = { onToggleProcessEffects() }
-                    )
-                    Text(
-                        text = "Process through effects",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-
-                if (wavLoaded) {
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    // File name
-                    fileName?.let { name ->
-                        Text(
-                            text = name,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                    }
-
-                    // Seek slider
-                    if (durationSec > 0) {
-                        Slider(
-                            value = positionSec.toFloat().coerceIn(0f, durationSec.toFloat()),
-                            onValueChange = { onSeek(it.toDouble()) },
-                            valueRange = 0f..durationSec.toFloat(),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = formatWavTime(positionSec),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = formatWavTime(durationSec),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    // Playback controls
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = onToggleRepeat, modifier = Modifier.size(36.dp)) {
-                            Icon(
-                                Icons.Default.Repeat,
-                                contentDescription = if (repeat) "Repeat on" else "Repeat off",
-                                tint = if (repeat) MaterialTheme.colorScheme.primary
-                                       else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(16.dp))
-                        IconButton(onClick = onRestart, modifier = Modifier.size(36.dp)) {
-                            Icon(
-                                Icons.Default.SkipPrevious,
-                                contentDescription = "Restart",
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        IconButton(onClick = onPlayPause, modifier = Modifier.size(44.dp)) {
-                            Icon(
-                                if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause" else "Play",
-                                modifier = Modifier.size(32.dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        IconButton(onClick = onStop, modifier = Modifier.size(36.dp)) {
-                            Icon(
-                                Icons.Default.StopCircle,
-                                contentDescription = "Stop",
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
-                    }
-
-                    // Unload button
-                    Spacer(modifier = Modifier.height(8.dp))
-                    TextButton(onClick = onClose) {
-                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Unload")
-                    }
-                } else if (!isEngineRunning) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Start the engine to load a WAV file",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        }
-    )
-}
-
-@Composable
-private fun WavPlaybackBar(
-    fileName: String?,
-    positionSec: Double,
-    durationSec: Double,
-    isPlaying: Boolean,
-    repeat: Boolean,
-    onPlayPause: () -> Unit,
-    onRestart: () -> Unit,
-    onStop: () -> Unit,
-    onToggleRepeat: () -> Unit,
-    onSeek: (Double) -> Unit,
-    onClose: () -> Unit
-) {
-    Surface(tonalElevation = 1.dp) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp)
-        ) {
-            // File name + close
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Default.MusicNote,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Spacer(modifier = Modifier.width(4.dp))
-                Text(
-                    text = fileName ?: "WAV",
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(onClick = onClose, modifier = Modifier.size(24.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(16.dp))
-                }
-            }
-
-            // Progress slider
-            if (durationSec > 0) {
-                Slider(
-                    value = positionSec.toFloat().coerceIn(0f, durationSec.toFloat()),
-                    onValueChange = { onSeek(it.toDouble()) },
-                    valueRange = 0f..durationSec.toFloat(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(24.dp)
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = formatWavTime(positionSec),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = formatWavTime(durationSec),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            // Playback controls
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onToggleRepeat, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        Icons.Default.Repeat,
-                        contentDescription = if (repeat) "Repeat on" else "Repeat off",
-                        tint = if (repeat) MaterialTheme.colorScheme.primary
-                               else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(16.dp))
-                IconButton(onClick = onRestart, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        Icons.Default.SkipPrevious,
-                        contentDescription = "Restart",
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                IconButton(onClick = onPlayPause, modifier = Modifier.size(44.dp)) {
-                    Icon(
-                        if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        modifier = Modifier.size(32.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(8.dp))
-                IconButton(onClick = onStop, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        Icons.Default.StopCircle,
-                        contentDescription = "Stop",
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-
-private fun formatWavTime(sec: Double): String {
-    val totalSec = sec.coerceAtLeast(0.0).toInt()
-    val m = totalSec / 60
-    val s = totalSec % 60
-    return "%d:%02d".format(m, s)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -3474,72 +3414,6 @@ private fun PresetSaveDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
-private fun RecordingPickerDialog(
-    onPickRecording: (path: String, isRaw: Boolean) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val context = LocalContext.current
-    val recordings = remember { RecordingManager.listRecordings(context) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Select Recording") },
-        text = {
-            if (recordings.isEmpty()) {
-                Text(
-                    "No recordings available.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.heightIn(max = 400.dp)
-                ) {
-                    items(recordings, key = { it.timestamp }) { entry ->
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(
-                                    text = entry.displayName,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    text = formatWavTime(entry.durationSec),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Spacer(modifier = Modifier.height(4.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(
-                                        onClick = { onPickRecording(entry.rawFile.absolutePath, true) },
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                                    ) {
-                                        Text("Raw", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                    OutlinedButton(
-                                        onClick = { onPickRecording(entry.processedFile.absolutePath, false) },
-                                        modifier = Modifier.weight(1f),
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                                    ) {
-                                        Text("Processed", style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
         }
     )
 }

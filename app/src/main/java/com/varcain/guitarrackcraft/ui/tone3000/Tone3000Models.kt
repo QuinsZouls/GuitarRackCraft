@@ -53,9 +53,21 @@ data class Tone(
     val irs_count: Int = 0,
     val custom_models_count: Int = 0,
     val tags: List<Tag>? = null,
-    val models: List<Model>? = null
+    /** Make and model of the captured gear, e.g. "Fender Twin Reverb". */
+    val makes: List<Tag>? = null,
+    /** Whether the signed-in user has favorited this tone. */
+    val is_favorite: Boolean = false
 ) : Serializable {
     fun formatValue(): String? = format ?: platform
+
+    fun isIr(): Boolean = formatValue().equals("ir", ignoreCase = true)
+
+    /** "1 model", "12 models", "3 IRs": IR tones count their files in irs_count. */
+    fun fileCountLabel(architecture: Architecture?): String {
+        val count = if (isIr()) irs_count.takeIf { it > 0 } ?: models_count else modelCountFor(architecture)
+        val noun = if (isIr()) "IR" else "model"
+        return if (count == 1) "1 $noun" else "$count ${noun}s"
+    }
 
     fun modelCountFor(architecture: Architecture?): Int = when (architecture) {
         Architecture.A1 -> a1_models_count.takeIf { it > 0 } ?: models_count
@@ -71,9 +83,14 @@ data class Tone(
 data class EmbeddedUser(
     val id: String,
     val username: String,
+    /** Only ever set for verified creators. */
+    val display_name: String? = null,
+    val is_verified: Boolean = false,
     val avatar_url: String? = null,
     val url: String
-) : Serializable
+) : Serializable {
+    fun displayName(): String = display_name ?: username
+}
 
 data class Tag(
     val id: String? = null,
@@ -87,27 +104,28 @@ data class Session(
     val token_type: String
 ) : Serializable
 
-data class AuthRequest(
-    val api_key: String
-) : Serializable
-
-data class RefreshRequest(
-    val refresh_token: String,
-    val access_token: String
+/** A tag with its public tone count, from GET /tags. */
+data class PublicTag(
+    val name: String,
+    val tones_count: Int = 0
 ) : Serializable
 
 data class User(
     val id: String,
     val username: String,
+    val display_name: String? = null,
     val bio: String? = null,
     val avatar_url: String? = null,
     val url: String
-) : Serializable
+) : Serializable {
+    fun displayName(): String = display_name ?: username
+}
 
 data class Model(
     val id: String,
     val name: String,
-    val size: String,
+    /** null for A2 NAM models, which have no size tiers. */
+    val size: String? = null,
     val format: String? = null,
     /** Deprecated TONE3000 response field kept for old cached/API responses. */
     val platform: String? = null,
@@ -117,6 +135,45 @@ data class Model(
     val updated_at: String? = null
 ) : Serializable {
     fun formatValue(tone: Tone? = null): String? = format ?: platform ?: tone?.formatValue()
+}
+
+/** Per-model progress shown along the bottom edge of a model card during download/save/load. */
+data class ModelDownloadProgress(
+    val stepLabel: String,
+    /** Overall 0f..1f progress across steps, or null when indeterminate. */
+    val progress: Float?,
+    val isComplete: Boolean = false,
+    val isError: Boolean = false
+) {
+    val isInProgress: Boolean get() = !isComplete && !isError
+
+    companion object {
+        fun connecting() = ModelDownloadProgress("Connecting...", null)
+
+        fun downloading(bytesRead: Long, totalBytes: Long, weight: Float): ModelDownloadProgress =
+            if (totalBytes > 0L) {
+                val frac = (bytesRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                val pct = (frac * 100f).toInt()
+                ModelDownloadProgress("Downloading... $pct%", frac * weight)
+            } else {
+                val kb = bytesRead / 1024L
+                val label = if (kb > 0L) "Downloading... $kb KB" else "Downloading..."
+                ModelDownloadProgress(label, null)
+            }
+
+        fun saving(progress: Float) = ModelDownloadProgress("Saving...", progress)
+        fun loading(progress: Float) = ModelDownloadProgress("Loading into rack...", progress)
+        fun completed(label: String) = ModelDownloadProgress(label, 1f, isComplete = true)
+        fun failed(message: String) = ModelDownloadProgress(message, 1f, isError = true)
+    }
+}
+
+/** The tone lists of the TONE3000 screen; [path] is the /tones/{path} list, null for search. */
+enum class ToneTab(val label: String, val path: String?) {
+    SEARCH("Search", null),
+    FAVORITES("Favorites", "favorited"),
+    DOWNLOADED("Downloaded", "downloaded"),
+    CREATED("Created", "created")
 }
 
 enum class Platform(val value: String, val displayName: String) {
@@ -136,16 +193,20 @@ enum class Platform(val value: String, val displayName: String) {
 
 enum class Gear(val value: String, val displayName: String) {
     AMP("amp", "Amp"),
-    AMP_CAB("amp-cab", "Amp Cab"),
-    FULL_RIG("full-rig", "Full Rig"),
+    AMP_CAB("amp-cab", "Amp + Cab"),
+    CAB("cab", "Cab"),
     PEDAL("pedal", "Pedal"),
     OUTBOARD("outboard", "Outboard"),
-    IR("ir", "IR");
+    SPACE("space", "Space"),
+    EXPERIMENTAL("experimental", "Experimental");
 
     companion object {
         fun fromString(value: String?): String {
             if (value == null) return "Unknown"
-            return values().find { it.value.lowercase() == value.lowercase() }?.displayName ?: value.replaceFirstChar { it.uppercase() }
+            // full-rig is the deprecated name of amp-cab
+            val normalized = if (value.equals("full-rig", ignoreCase = true)) "amp-cab" else value
+            return values().find { it.value.equals(normalized, ignoreCase = true) }?.displayName
+                ?: value.replaceFirstChar { it.uppercase() }
         }
     }
 }

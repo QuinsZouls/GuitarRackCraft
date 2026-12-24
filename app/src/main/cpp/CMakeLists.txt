@@ -114,6 +114,7 @@ include_directories(
     ${CMAKE_CURRENT_SOURCE_DIR}/plugin
     ${CMAKE_CURRENT_SOURCE_DIR}/plugin/lv2
     ${CMAKE_CURRENT_SOURCE_DIR}/engine
+    ${CMAKE_CURRENT_SOURCE_DIR}/usb
     ${CMAKE_CURRENT_SOURCE_DIR}/jni
     ${CMAKE_CURRENT_SOURCE_DIR}/x11
     ${OBOE_ROOT}/include
@@ -164,8 +165,12 @@ add_library(utils STATIC
 # Audio engine
 add_library(audio_engine STATIC
     engine/AudioEngine.cpp
+    engine/Metronome.cpp
     engine/AudioRecorder.cpp
+    engine/PlaybackSession.cpp
     engine/OfflineProcessor.cpp
+    usb/UacDescriptor.cpp
+    usb/UacStream.cpp
 )
 target_link_libraries(audio_engine utils)
 

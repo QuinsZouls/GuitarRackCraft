@@ -27,6 +27,15 @@ object AudioEngine {
 
     fun start(sampleRate: Float = 48000f, inputDeviceId: Int = 0, outputDeviceId: Int = 0, bufferFrames: Int = 0): Boolean =
         native.startEngine(sampleRate, inputDeviceId, outputDeviceId, bufferFrames)
+    fun startUsb(usbFd: Int, rawDescriptors: ByteArray, sampleRate: Float = 48000f, bufferFrames: Int = 0, inputChannel: Int = 0): Boolean =
+        native.startUsbEngine(usbFd, rawDescriptors, sampleRate, bufferFrames, inputChannel)
+    fun isUsbStreamAlive(): Boolean = native.isUsbStreamAlive()
+    fun setUsbOutputGain(gain: Float) = native.setUsbOutputGain(gain)
+    fun setMetronome(bpm: Int, beats: Int, accents: Int, volume: Int, waiting: Boolean) =
+        native.nativeSetMetronome(bpm, beats, accents, volume, waiting)
+    fun isMetronomeWaiting() = native.nativeIsMetronomeWaiting()
+    fun isMetronomeFollowingTransport() = native.nativeIsMetronomeFollowingTransport()
+    fun getMetronomeBeat() = native.nativeGetMetronomeBeat()
     fun stop() = native.stopEngine()
     fun isRunning(): Boolean = native.isEngineRunning()
     fun getSampleRate(): Float = native.getSampleRate()
@@ -38,6 +47,7 @@ object AudioEngine {
     fun getOutputLevel(): Float = native.getOutputLevel()
     fun getCpuLoad(): Float = native.getCpuLoad()
     fun getXRunCount(): Int = native.getXRunCount()
+    fun resetXRunCount() = native.resetXRunCount()
     fun isInputClipping(): Boolean = native.isInputClipping()
     fun isOutputClipping(): Boolean = native.isOutputClipping()
     fun resetClipping() = native.resetClipping()

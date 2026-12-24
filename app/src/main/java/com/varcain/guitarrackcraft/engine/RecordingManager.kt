@@ -50,6 +50,7 @@ object RecordingManager {
     private const val DIR_NAME = "recordings"
     private val fileTimestampFormat = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US)
     private val displayFormat = SimpleDateFormat("MMM dd, yyyy h:mm:ss a", Locale.US)
+    private val shortFormat = SimpleDateFormat("MMM d, HH:mm", Locale.US)
 
     private fun recordingsDir(context: Context): File {
         val dir = File(context.filesDir, DIR_NAME)
@@ -57,20 +58,28 @@ object RecordingManager {
         return dir
     }
 
-    fun startRecording(context: Context): Boolean {
+    /** The files of a recording being made. */
+    data class Files(val timestamp: String, val raw: File, val processed: File)
+
+    /** Starts recording; returns its files, or null if it could not start. */
+    fun startRecordingFiles(
+        context: Context,
+        metronome: MetronomeSnapshot,
+        withBackingTracks: Boolean = false,
+    ): Files? {
         val engine = NativeEngine.getInstance()
-        if (!engine.isEngineRunning()) return false
+        if (!engine.isEngineRunning()) return null
 
         val dir = recordingsDir(context)
         val ts = fileTimestampFormat.format(Date())
 
-        // Save sidecar preset if rack has plugins
+        // A dry recording still has a metronome preset.
         try {
             val stateJson = engine.saveChainState()
             if (stateJson != null) {
                 val root = JSONObject(stateJson)
-                val plugins = root.optJSONArray("plugins")
-                if (plugins != null && plugins.length() > 0) {
+                if (root.optJSONArray("plugins") != null) {
+                    metronome.forRecording().attachTo(root)
                     File(dir, "Preset_$ts.json").writeText(root.toString(2))
                     Log.i(TAG, "startRecording: saved sidecar preset for $ts")
                 }
@@ -79,10 +88,34 @@ object RecordingManager {
             Log.e(TAG, "startRecording: failed to save sidecar preset", e)
         }
 
-        val rawPath = File(dir, "Raw_$ts.wav").absolutePath
-        val processedPath = File(dir, "Processed_$ts.wav").absolutePath
-        return engine.startRecording(rawPath, processedPath)
+        val raw = File(dir, "Raw_$ts.wav")
+        val processed = File(dir, "Processed_$ts.wav")
+        // Playback may have ended while saving the sidecar. Check immediately
+        // before recording so a take can wait for its first playback frame.
+        val awaitPlayback = withBackingTracks && !PlaybackEngine.isPlaying()
+        if (!engine.startRecording(raw.absolutePath, processed.absolutePath, awaitPlayback)) return null
+        return Files(ts, raw, processed)
     }
+
+    /** A recording's files, if its raw file is there. */
+    fun filesFor(context: Context, timestamp: String): Files? {
+        val dir = recordingsDir(context)
+        val raw = File(dir, "Raw_$timestamp.wav")
+        return if (raw.exists()) Files(timestamp, raw, File(dir, "Processed_$timestamp.wav")) else null
+    }
+
+    /** Deletes a recording's files: both WAVs and its preset. */
+    fun deleteRecording(context: Context, timestamp: String) {
+        val dir = recordingsDir(context)
+        File(dir, "Raw_$timestamp.wav").delete()
+        File(dir, "Processed_$timestamp.wav").delete()
+        File(dir, "Preset_$timestamp.json").delete()
+    }
+
+    /** "Dec 14, 18:02" for a recording's timestamp. */
+    fun shortName(timestamp: String): String = try {
+        fileTimestampFormat.parse(timestamp)?.let { shortFormat.format(it) } ?: timestamp
+    } catch (_: Exception) { timestamp }
 
     fun stopRecording() {
         NativeEngine.getInstance().stopRecording()

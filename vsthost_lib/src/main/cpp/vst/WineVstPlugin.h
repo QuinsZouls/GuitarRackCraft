@@ -8,6 +8,7 @@
 #include "../launcher/WineHostProcess.h"
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,6 +74,9 @@ private:
     std::string nativeLibDir_;
     std::string winePrefix_;
     int displayNumber_ = -1;
+    // Host<->guest IPC files, unique to this instance (see the constructor).
+    std::string shmPath_;
+    std::string pickerPath_;
 
     float sampleRate_ = 48000.0f;
     uint32_t bufferSize_ = 0;
@@ -89,6 +93,11 @@ private:
     // from the guest snapshot. Used as a fallback for legacy guest builds.
     mutable std::vector<float> paramMirror_;
 
+    // Deferred state to restore if restoreState() was called before the Wine
+    // guest booted (e.g. preset loaded while the audio engine was stopped).
+    std::optional<guitarrackcraft::PluginState> pendingRestoreState_;
+
+    void shutdownGuest();
     bool requestGuestState(uint32_t command, const std::string& path,
                            uint64_t size, uint64_t* outSize,
                            std::string* error) const;

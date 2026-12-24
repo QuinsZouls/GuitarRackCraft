@@ -20,6 +20,7 @@
 #ifndef GUITARRACKCRAFT_PLUGIN_CHAIN_H
 #define GUITARRACKCRAFT_PLUGIN_CHAIN_H
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <vector>
@@ -49,10 +50,14 @@ public:
     size_t getSize() const;
     IPlugin* getPlugin(int index);
 
+    /** Underruns the plugins reported while processing in this chain: only grows. */
+    int32_t getUnderrunCount() const { return underruns_.load(std::memory_order_relaxed); }
+
     void setParameter(int pluginIndex, uint32_t portIndex, float value);
     float getParameter(int pluginIndex, uint32_t portIndex) const;
 
     void setPluginFilePath(int pluginIndex, const std::string& propertyUri, const std::string& path);
+    std::string getPluginFilePath(int pluginIndex, const std::string& propertyUri);
 
     /** Inject an atom message into a plugin (thread-safe, holds shared_lock). */
     void injectAtom(int pluginIndex, const void* data, uint32_t size);
@@ -70,6 +75,8 @@ public:
 private:
     std::vector<std::unique_ptr<IPlugin>> plugins_;
     mutable std::shared_mutex chainMutex_;
+    // Counted per process() call, so plugins leaving the chain don't take theirs along
+    std::atomic<int32_t> underruns_{0};
 
     float sampleRate_ = 0.0f;
     uint32_t bufferSize_ = 0;
